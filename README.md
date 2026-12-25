@@ -1,15 +1,8 @@
-<div align="center">
-  <img src="./assets/logo.svg" width="96" height="96" alt="LaTeX Studio Logo" />
-  <h1>LaTeX Studio for Antigravity</h1>
-  <p>
-    LaTeX compilation and live preview studio for <strong>Google Antigravity</strong> (Windows, macOS, and Linux).
-  </p>
-  <p>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" /></a>
-    <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg" alt="Node.js >= 20" />
-    <img src="https://img.shields.io/badge/MCP--App-Zero--Dependency%20Bundle-1967D2.svg" alt="Zero-Dependency Bundle" />
-  </p>
-</div>
+# LaTeX Studio for Antigravity
+
+LaTeX compilation and live preview studio for **Google Antigravity** (Windows, macOS, and Linux).
+
+`v3.3.0` · [MIT License](./LICENSE) · `Node.js >= 20` · `Zero-Dependency MCP App`
 
 ## Features
 
