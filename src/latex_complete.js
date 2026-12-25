@@ -232,6 +232,7 @@ const COMMANDS = [
 const COMMAND_OPTIONS = COMMANDS.map(([label, detail, tmpl]) =>
   snippetCompletion(tmpl, { label, detail, type: "keyword" })
 );
+const BUILTIN_CMD_SET = new Set(COMMANDS.map(([label]) => label));
 
 function scanLiveLabels(docText, activeFile) {
   const seen = new Set();
@@ -254,13 +255,20 @@ function scanLiveLabels(docText, activeFile) {
 
 export function createLatexCompletionExtension(getContext) {
   const source = (ctx) => {
-    const { activeFile = "", bibKeys = [], labels = [], docText = "" } = getContext() || {};
+    const {
+      activeFile = "",
+      bibKeys = [],
+      labels = [],
+      files = [],
+      macros = {},
+      docText = "",
+    } = getContext() || {};
     if (activeFile.toLowerCase().endsWith(".bib")) return null;
 
     const before = ctx.state.sliceDoc(Math.max(0, ctx.pos - 120), ctx.pos);
 
     // 1. \cite{key1, key2...}
-    const citeM = before.match(/\\(?:cite|citep|citet|citeauthor|citeyear|autocite|parencite|textcite)\*?(?:\[[^\]]*\])*\{([^}]*)$/);
+    const citeM = before.match(/\\(?:cite|citep|citet|citeauthor|citeyear|autocite|parencite|textcite|footcite|cites)\*?(?:\[[^\]]*\])*\{([^}]*)$/);
     if (citeM) {
       const part = citeM[1];
       const commaIdx = part.lastIndexOf(",");
@@ -279,8 +287,8 @@ export function createLatexCompletionExtension(getContext) {
       };
     }
 
-    // 2. \ref{...}, \eqref{...}, \cref{...}
-    const refM = before.match(/\\(?:ref|eqref|cref|Cref|autoref|pageref)\{([^}]*)$/);
+    // 2. \ref{...}, \eqref{...}, \cref{...}, \nameref{...}
+    const refM = before.match(/\\(?:ref|eqref|cref|Cref|autoref|pageref|nameref)\{([^}]*)$/);
     if (refM) {
       const prefix = refM[1].trimStart();
       const from = ctx.pos - prefix.length;
@@ -303,7 +311,48 @@ export function createLatexCompletionExtension(getContext) {
       };
     }
 
-    // 3. \begin{env} or \end{env}
+    // 3. \input{...}, \include{...}, \subfile{...} -> project .tex files
+    const texFileM = before.match(/\\(?:input|include|subfile)\{([^}]*)$/);
+    if (texFileM && files.length) {
+      const prefix = texFileM[1].trimStart();
+      const from = ctx.pos - prefix.length;
+      const texFiles = files.filter((f) => f.toLowerCase().endsWith(".tex") && f !== activeFile);
+      if (texFiles.length) {
+        return {
+          from,
+          options: texFiles.map((f) => ({
+            label: f.replace(/\.tex$/i, ""),
+            detail: f,
+            type: "text",
+          })),
+          validFor: /^[\w/.-]*$/,
+        };
+      }
+    }
+
+    // 4. \bibliography{...}, \addbibresource{...} -> project .bib files
+    const bibFileM = before.match(/\\(?:bibliography|addbibresource)(?:\[[^\]]*\])?\{([^}]*)$/);
+    if (bibFileM && files.length) {
+      const part = bibFileM[1];
+      const commaIdx = part.lastIndexOf(",");
+      const prefix = (commaIdx >= 0 ? part.slice(commaIdx + 1) : part).trimStart();
+      const from = ctx.pos - prefix.length;
+      const isAddBib = bibFileM[0].startsWith("\\addbibresource");
+      const bibFiles = files.filter((f) => f.toLowerCase().endsWith(".bib"));
+      if (bibFiles.length) {
+        return {
+          from,
+          options: bibFiles.map((f) => ({
+            label: isAddBib ? f : f.replace(/\.bib$/i, ""),
+            detail: f,
+            type: "text",
+          })),
+          validFor: /^[\w/.-]*$/,
+        };
+      }
+    }
+
+    // 5. \begin{env} or \end{env}
     const envM = before.match(/\\(begin|end)\{([a-zA-Z*]*)$/);
     if (envM) {
       const isBegin = envM[1] === "begin";
@@ -330,12 +379,19 @@ export function createLatexCompletionExtension(getContext) {
       };
     }
 
-    // 4. General LaTeX command starting with "\"
+    // 6. General LaTeX command starting with "\" (built-ins + custom project macros)
     const cmdM = ctx.matchBefore(/\\[a-zA-Z*]*$/);
     if (cmdM && (cmdM.from < cmdM.to || ctx.explicit || cmdM.text === "\\")) {
+      const macroEntries = Object.entries(macros || {})
+        .filter(([name]) => name.startsWith("\\") && !BUILTIN_CMD_SET.has(name))
+        .map(([name, body]) => ({
+          label: name,
+          detail: String(body || "macro").slice(0, 40),
+          type: "function",
+        }));
       return {
         from: cmdM.from,
-        options: COMMAND_OPTIONS,
+        options: macroEntries.length ? [...macroEntries, ...COMMAND_OPTIONS] : COMMAND_OPTIONS,
         validFor: /^\\[a-zA-Z*]*$/,
       };
     }

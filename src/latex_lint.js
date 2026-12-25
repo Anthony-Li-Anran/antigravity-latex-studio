@@ -1,6 +1,20 @@
 import { linter } from "@codemirror/lint";
 
-const VERBATIM_ENVS = new Set(["verbatim", "verbatim*", "lstlisting", "minted", "comment"]);
+const VERBATIM_ENVS = new Set([
+  "verbatim",
+  "verbatim*",
+  "Verbatim",
+  "BVerbatim",
+  "LVerbatim",
+  "alltt",
+  "lstlisting",
+  "minted",
+  "comment",
+  "filecontents",
+  "filecontents*",
+  "luacode",
+  "luacode*",
+]);
 const MATH_ENVS = new Set([
   "equation",
   "equation*",
@@ -16,6 +30,21 @@ const MATH_ENVS = new Set([
   "flalign*",
   "eqnarray",
   "eqnarray*",
+  "cases",
+  "dcases",
+  "rcases",
+  "split",
+  "subequations",
+  "pmatrix",
+  "bmatrix",
+  "Bmatrix",
+  "vmatrix",
+  "Vmatrix",
+  "matrix",
+  "smallmatrix",
+  "array",
+  "math",
+  "displaymath",
 ]);
 
 function isEscaped(str, idx) {
@@ -38,13 +67,14 @@ function maskVerbSpans(text) {
   return text.replace(/\\verb\*?(.)([\s\S]*?)\1/g, (m) => " ".repeat(m.length));
 }
 
-function checkBibBraces(docText) {
+export function checkBibBraces(docText) {
   const diags = [];
   const stack = [];
   const len = docText.length;
+  let inQuotes = false;
   for (let i = 0; i < len; i++) {
     const ch = docText[i];
-    if (ch === "%" && (i === 0 || docText[i - 1] === "\n")) {
+    if (ch === "%" && !inQuotes && (i === 0 || docText[i - 1] === "\n")) {
       while (i < len && docText[i] !== "\n") i++;
       continue;
     }
@@ -52,6 +82,11 @@ function checkBibBraces(docText) {
       i++;
       continue;
     }
+    if (ch === '"' && stack.length <= 1) {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (inQuotes) continue;
     if (ch === "{") stack.push(i);
     else if (ch === "}") {
       if (stack.length === 0) {
@@ -67,7 +102,7 @@ function checkBibBraces(docText) {
   return diags;
 }
 
-function lintLatexDocument(docText, ctx) {
+export function lintLatexDocument(docText, ctx) {
   const { activeFile = "", bibKeys = [], labels = [] } = ctx || {};
   if (activeFile.toLowerCase().endsWith(".bib")) {
     return checkBibBraces(docText);
@@ -286,7 +321,7 @@ function lintLatexDocument(docText, ctx) {
           }
         }
 
-        if (/^(?:cite|citep|citet|autocite|parencite|textcite)\*?$/.test(cmd)) {
+        if (/^(?:cite|citep|citet|citeauthor|citeyear|autocite|parencite|textcite|footcite|cites)\*?$/.test(cmd)) {
           const argM = text.slice(cmdEnd, cmdEnd + 240).match(/^(?:\[[^\]]*\])*\s*\{([^}\n]+)\}/);
           if (argM) {
             const rawKeys = argM[1].split(",").map((k) => k.trim()).filter(Boolean);

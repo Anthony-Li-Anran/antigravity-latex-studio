@@ -1,6 +1,6 @@
 {
   "name": "antigravity-latex-studio",
-  "version": "3.3.0",
+  "version": "3.4.0",
   "type": "module",
   "private": true,
   "license": "MIT",
@@ -24,7 +24,8 @@
     "codemirror"
   ],
   "scripts": {
-    "build": "node build_ui.mjs"
+    "build": "node build_ui.mjs",
+    "test": "node test/run_tests.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.18.0",

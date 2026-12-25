@@ -25,17 +25,21 @@ function isEscaped(str, idx) {
   return c % 2 === 1;
 }
 
-function extractMacros(docText) {
+let lastMacroDoc = null;
+let lastMacroMap = {};
+
+export function extractMacros(docText) {
+  if (docText === lastMacroDoc) return lastMacroMap;
   const macros = {};
-  const sample = docText.slice(0, 24000);
+  const sample = String(docText || "").slice(0, 24000).replace(/(^|[^\\])%.*/gm, "$1");
   // 0-arg \newcommand{\foo}{bar}
-  const re0 = /\\(?:re)?newcommand\*?\{\s*(\\[a-zA-Z]+)\s*\}\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g;
+  const re0 = /\\(?:re|provide)?newcommand\*?\{\s*(\\[a-zA-Z]+)\s*\}\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g;
   let m;
   while ((m = re0.exec(sample)) !== null) {
     macros[m[1]] = m[2];
   }
   // 1-arg \newcommand{\foo}[1]{bar}
-  const re1 = /\\(?:re)?newcommand\*?\{\s*(\\[a-zA-Z]+)\s*\}\[1\]\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g;
+  const re1 = /\\(?:re|provide)?newcommand\*?\{\s*(\\[a-zA-Z]+)\s*\}\[1\]\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}/g;
   while ((m = re1.exec(sample)) !== null) {
     macros[m[1]] = m[2];
   }
@@ -44,7 +48,18 @@ function extractMacros(docText) {
   while ((m = reOp.exec(sample)) !== null) {
     macros[m[1]] = `\\operatorname{${m[2]}}`;
   }
+  lastMacroDoc = docText;
+  lastMacroMap = macros;
   return macros;
+}
+
+function isInsideLineComment(docText, pos) {
+  const lineStart = docText.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
+  const lineBefore = docText.slice(lineStart, pos);
+  for (let i = 0; i < lineBefore.length; i++) {
+    if (lineBefore[i] === "%" && !isEscaped(lineBefore, i)) return true;
+  }
+  return false;
 }
 
 function sanitizeMathBody(body, envName) {
@@ -56,7 +71,9 @@ function sanitizeMathBody(body, envName) {
   return tex;
 }
 
-function findEnclosingMath(docText, pos) {
+export function findEnclosingMath(docText, pos) {
+  if (isInsideLineComment(docText, pos)) return null;
+
   // Search a bounded window around cursor for snappy performance
   const WIN = 2400;
   const winStart = Math.max(0, pos - WIN);
@@ -125,28 +142,76 @@ function findEnclosingMath(docText, pos) {
     }
   }
 
-  // 5. Inline $ ... $ on same paragraph (no blank line inside)
-  const lineStart = docText.lastIndexOf("\n", pos - 1) + 1;
-  let lineEnd = docText.indexOf("\n", pos);
-  if (lineEnd === -1) lineEnd = docText.length;
-  const line = docText.slice(lineStart, lineEnd);
-  const relLine = pos - lineStart;
+  // 5. Inline $ ... $ within the same paragraph (no blank line inside)
+  let paraStart = pos;
+  while (paraStart > 0) {
+    const prevNl = docText.lastIndexOf("\n", paraStart - 1);
+    if (prevNl === -1) {
+      paraStart = 0;
+      break;
+    }
+    const lineBefore = docText.slice(prevNl + 1, paraStart);
+    if (paraStart < pos && lineBefore.trim() === "") {
+      paraStart = prevNl + 1;
+      break;
+    }
+    if (pos - prevNl > 480) {
+      paraStart = prevNl + 1;
+      break;
+    }
+    paraStart = prevNl;
+  }
+  let paraEnd = pos;
+  while (paraEnd < docText.length) {
+    const nextNl = docText.indexOf("\n", paraEnd);
+    if (nextNl === -1) {
+      paraEnd = docText.length;
+      break;
+    }
+    if (nextNl - pos > 480) {
+      paraEnd = nextNl;
+      break;
+    }
+    const afterNl = docText.indexOf("\n", nextNl + 1);
+    const nextLine = docText.slice(nextNl + 1, afterNl === -1 ? docText.length : afterNl);
+    if (nextLine.trim() === "") {
+      paraEnd = nextNl;
+      break;
+    }
+    paraEnd = nextNl + 1;
+  }
 
+  const para = docText.slice(paraStart, paraEnd);
+  const relPara = pos - paraStart;
   let i = 0;
-  while (i < line.length) {
-    if (line[i] === "%" && !isEscaped(line, i)) break;
-    if (line[i] === "$" && !isEscaped(line, i) && line[i + 1] !== "$") {
+  while (i < para.length) {
+    if (para[i] === "%" && !isEscaped(para, i)) {
+      const nl = para.indexOf("\n", i);
+      if (nl === -1) break;
+      i = nl + 1;
+      continue;
+    }
+    if (para[i] === "$" && !isEscaped(para, i) && para[i + 1] !== "$") {
       let j = i + 1;
-      while (j < line.length) {
-        if (line[j] === "$" && !isEscaped(line, j) && line[j + 1] !== "$") break;
+      while (j < para.length) {
+        if (para[j] === "%" && !isEscaped(para, j)) {
+          const nl = para.indexOf("\n", j);
+          if (nl === -1) {
+            j = para.length;
+            break;
+          }
+          j = nl + 1;
+          continue;
+        }
+        if (para[j] === "$" && !isEscaped(para, j) && para[j + 1] !== "$") break;
         j++;
       }
-      if (j < line.length && relLine >= i && relLine <= j + 1) {
-        const inner = line.slice(i + 1, j).trim();
+      if (j < para.length && relPara >= i && relPara <= j + 1) {
+        const inner = para.slice(i + 1, j).replace(/(^|[^\\])%.*/gm, "$1").trim();
         if (inner) {
           return {
-            from: lineStart + i,
-            to: lineStart + j + 1,
+            from: paraStart + i,
+            to: paraStart + j + 1,
             displayMode: false,
             tex: inner,
           };
@@ -161,7 +226,7 @@ function findEnclosingMath(docText, pos) {
   return null;
 }
 
-function buildTooltip(state, isEnabled) {
+function buildTooltip(state, isEnabled, projectMacros) {
   if (!isEnabled) return null;
   const head = state.selection.main.head;
   const docText = state.doc.toString();
@@ -177,7 +242,8 @@ function buildTooltip(state, isEnabled) {
       const dom = document.createElement("div");
       dom.className = "cm-math-preview";
       try {
-        const macros = extractMacros(docText);
+        const localMacros = extractMacros(docText);
+        const macros = projectMacros ? { ...projectMacros, ...localMacros } : localMacros;
         dom.innerHTML = katex.renderToString(math.tex, {
           displayMode: math.displayMode,
           throwOnError: false,
@@ -194,15 +260,15 @@ function buildTooltip(state, isEnabled) {
   };
 }
 
-export function createMathPreviewExtension(isEnabledFn) {
+export function createMathPreviewExtension(isEnabledFn, getProjectMacrosFn) {
   return StateField.define({
     create(state) {
-      return buildTooltip(state, isEnabledFn());
+      return buildTooltip(state, isEnabledFn(), getProjectMacrosFn?.());
     },
     update(val, tr) {
       const toggled = tr.effects.some((e) => e.is(toggleMathPreviewEffect));
       if (!tr.docChanged && !tr.selection && !toggled) return val;
-      return buildTooltip(tr.state, isEnabledFn());
+      return buildTooltip(tr.state, isEnabledFn(), getProjectMacrosFn?.());
     },
     provide: (f) => showTooltip.from(f),
   });

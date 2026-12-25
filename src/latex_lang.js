@@ -51,7 +51,7 @@ export const latexLanguage = StreamLanguage.define({
     return { inMath: false, mathDelim: "", expectArgKind: null, inArgBrace: false };
   },
   token(stream, state) {
-    // Escaped comment inside normal mode
+    // Comments (work both outside and inside math mode without breaking math state)
     if (stream.match(/^%.*/)) {
       return "comment";
     }
@@ -68,12 +68,23 @@ export const latexLanguage = StreamLanguage.define({
         state.mathDelim = "";
         return "number";
       }
+      if (state.mathDelim === "\\[" && stream.match("\\]")) {
+        state.inMath = false;
+        state.mathDelim = "";
+        return "number";
+      }
+      if (state.mathDelim === "\\(" && stream.match("\\)")) {
+        state.inMath = false;
+        state.mathDelim = "";
+        return "number";
+      }
       if (stream.match(/^\\./)) {
         return "number";
       }
-      if (stream.next()) {
+      if (stream.match(/^[^%$\\]+/)) {
         return "number";
       }
+      stream.next();
       return "number";
     }
 
@@ -110,6 +121,16 @@ export const latexLanguage = StreamLanguage.define({
     if (stream.match("$")) {
       state.inMath = true;
       state.mathDelim = "$";
+      return "number";
+    }
+    if (stream.match("\\[")) {
+      state.inMath = true;
+      state.mathDelim = "\\[";
+      return "number";
+    }
+    if (stream.match("\\(")) {
+      state.inMath = true;
+      state.mathDelim = "\\(";
       return "number";
     }
 

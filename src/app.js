@@ -21,8 +21,10 @@ import { createMathPreviewExtension, toggleMathPreviewEffect } from "./math_prev
 // Run pdf.js worker in-thread so it works cleanly under strict MCP App CSP
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const app = new App({ name: "LaTeX Studio", version: "3.3.0" }, {});
+const app = new App({ name: "LaTeX Studio", version: "3.4.0" }, {});
 const IS_MAC = /Mac|iPod|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+const ENGINE_ORDER = ["auto", "pdflatex", "xelatex", "lualatex"];
+const ENGINE_LABELS = { auto: "Auto", pdflatex: "pdflatex", xelatex: "xelatex", lualatex: "lualatex" };
 
 function joinDisplayPath(dir, rel) {
   if (!dir) return rel || "";
@@ -70,7 +72,11 @@ const state = {
   outline: [],
   bibKeys: [],
   labels: [],
+  macros: {},
+  recentDirs: [],
   mathPreviewEnabled: true,
+  enginePref: "auto",
+  autoCompileOnSave: false,
   fileMtimeMs: 0,
   pdfExists: false,
   pdfMtimeMs: 0,
@@ -113,6 +119,9 @@ const state = {
 
   // PDF selection popover state
   pendingPdfSel: null, // { page, xPt, yPt, text, rect }
+
+  // Safe two-click reload confirm (avoids blocked window.confirm in sandboxed iframe)
+  reloadConfirmUntil: 0,
 
   // Host capabilities
   hostCaps: {
@@ -260,6 +269,8 @@ const editorView = new EditorView({
         activeFile: state.activeFile,
         bibKeys: state.bibKeys,
         labels: state.labels,
+        files: state.files,
+        macros: state.macros,
         docText: state.content,
       })),
       createLatexLinterExtension(() => ({
@@ -267,7 +278,7 @@ const editorView = new EditorView({
         bibKeys: state.bibKeys,
         labels: state.labels,
       })),
-      createMathPreviewExtension(() => state.mathPreviewEnabled),
+      createMathPreviewExtension(() => state.mathPreviewEnabled, () => state.macros),
       keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
       EditorView.domEventHandlers({
         mousedown(event, view) {
@@ -636,9 +647,99 @@ function renderLogs() {
 function closeAllPopovers() {
   $("projectPopover").classList.remove("open");
   $("btnProject").classList.remove("open");
+  $("btnProject").setAttribute("aria-expanded", "false");
   $("filePopover").classList.remove("open");
   $("btnFileSwitch").classList.remove("open");
+  $("btnFileSwitch").setAttribute("aria-expanded", "false");
   $("morePopover").classList.remove("open");
+  $("btnMore").setAttribute("aria-expanded", "false");
+}
+
+function renderRecentDirs() {
+  const wrap = $("recentDirsWrap");
+  const list = $("recentDirsList");
+  if (!wrap || !list) return;
+  const dirs = Array.isArray(state.recentDirs) ? state.recentDirs : [];
+  if (!dirs.length) {
+    wrap.style.display = "none";
+    list.innerHTML = "";
+    return;
+  }
+  wrap.style.display = "flex";
+  list.innerHTML = "";
+  for (const dir of dirs) {
+    const name = dir.split(/[\\/]/).filter(Boolean).pop() || dir;
+    const btn = document.createElement("button");
+    btn.className = "recent-dir-item" + (dir === state.paperDir ? " active" : "");
+    btn.title = dir;
+    btn.innerHTML = `<span class="recent-dir-name">${escapeHtml(name)}</span><span class="recent-dir-path">${escapeHtml(dir)}</span>`;
+    btn.onclick = () => {
+      closeAllPopovers();
+      if (dir !== state.paperDir) loadState(dir, "", true);
+    };
+    list.appendChild(btn);
+  }
+}
+
+let savePrefsTimer = null;
+function scheduleSavePrefs() {
+  clearTimeout(savePrefsTimer);
+  savePrefsTimer = setTimeout(async () => {
+    try {
+      await app.callServerTool({
+        name: "ls_save_prefs",
+        arguments: {
+          wordWrap: state.wordWrap,
+          mathPreviewEnabled: state.mathPreviewEnabled,
+          paperDim: state.paperDim,
+          splitRatio: state.splitRatio,
+          enginePref: state.enginePref,
+          autoCompileOnSave: state.autoCompileOnSave,
+        },
+      });
+    } catch {
+      // ignore silent pref save errors
+    }
+  }, 240);
+}
+
+function syncPrefsUI() {
+  const wrapState = $("menuWrapState");
+  if (wrapState) wrapState.textContent = state.wordWrap ? "On" : "Off";
+  const mathState = $("menuMathPreviewState");
+  if (mathState) mathState.textContent = state.mathPreviewEnabled ? "On" : "Off";
+  const engineState = $("menuEngineState");
+  if (engineState) engineState.textContent = ENGINE_LABELS[state.enginePref] || "Auto";
+  const autoState = $("menuAutoCompileState");
+  if (autoState) autoState.textContent = state.autoCompileOnSave ? "On" : "Off";
+  $("pdfPane").classList.toggle("paper-dim", state.paperDim);
+  $("btnPaperDim").classList.toggle("is-active", state.paperDim);
+}
+
+function applyPrefs(prefs) {
+  if (!prefs || typeof prefs !== "object") return;
+  if (typeof prefs.wordWrap === "boolean") {
+    state.wordWrap = prefs.wordWrap;
+    applyWordWrap();
+  }
+  if (typeof prefs.mathPreviewEnabled === "boolean") {
+    state.mathPreviewEnabled = prefs.mathPreviewEnabled;
+    editorView.dispatch({ effects: toggleMathPreviewEffect.of(state.mathPreviewEnabled) });
+  }
+  if (typeof prefs.paperDim === "boolean") {
+    state.paperDim = prefs.paperDim;
+  }
+  if (typeof prefs.splitRatio === "number" && Number.isFinite(prefs.splitRatio)) {
+    state.splitRatio = Math.max(0.24, Math.min(0.76, prefs.splitRatio));
+    applyLayout();
+  }
+  if (typeof prefs.enginePref === "string" && ENGINE_ORDER.includes(prefs.enginePref)) {
+    state.enginePref = prefs.enginePref;
+  }
+  if (typeof prefs.autoCompileOnSave === "boolean") {
+    state.autoCompileOnSave = prefs.autoCompileOnSave;
+  }
+  syncPrefsUI();
 }
 
 function applySidebar() {
@@ -717,6 +818,12 @@ function applyLayout() {
 /* ==================== OFFLINE VECTOR PDF.JS VIEWER ==================== */
 
 function renderPdfEmpty(title, desc) {
+  if (state.pageObserver) {
+    state.pageObserver.disconnect();
+    state.pageObserver = null;
+  }
+  state.visiblePages.clear();
+  state.renderedPagesOrder = [];
   state.pageCount = 0;
   state.pageSlots = [];
   $("pageTotal").textContent = "/ 0";
@@ -724,7 +831,7 @@ function renderPdfEmpty(title, desc) {
   $("pdfPages").innerHTML = `
     <div class="pdf-empty">
       <div class="pdf-empty-icon">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
           <polyline points="14 2 14 8 20 8"></polyline>
         </svg>
@@ -932,6 +1039,15 @@ async function loadPdfDocument(preserveScroll = true) {
     if (b) b.onclick = () => pickFolderDialog();
     return;
   }
+  if (!state.dirExists) {
+    renderPdfEmpty(
+      "Folder not found",
+      'The configured directory could not be found on disk.<br/><button id="btnEmptyBrowse" class="empty-browse-btn" type="button">Browse folder…</button>'
+    );
+    const b = $("btnEmptyBrowse");
+    if (b) b.onclick = () => pickFolderDialog();
+    return;
+  }
   if (!state.pdfExists) {
     renderPdfEmpty(
       "No compiled preview",
@@ -1059,7 +1175,10 @@ function applyZoomRelayout() {
   if (!state.pageSlots.length) return;
   const firstSlot = state.pageSlots[0];
   const nextScale = computeTargetScale(firstSlot.baseWidth);
-  if (Math.abs(nextScale - state.currentScale) < 0.01) return;
+  if (Math.abs(nextScale - state.currentScale) < 0.01) {
+    updateZoomLabel();
+    return;
+  }
 
   const scroller = $("pdfPages");
   const ratio = scroller.scrollHeight > 0 ? scroller.scrollTop / scroller.scrollHeight : 0;
@@ -1323,7 +1442,7 @@ async function submitPdfComment() {
 /* ==================== SERVER ACTIONS ==================== */
 
 async function loadState(paperDir, activeFile, forcePdfReload = false) {
-  setStatus("Loading...", "busy");
+  setStatus("Loading…", "busy");
   const res = await app.callServerTool({
     name: "ls_get_state",
     arguments: {
@@ -1353,6 +1472,9 @@ async function applyProjectState(sc, fetchPdf = true, forcePdfReload = false) {
   state.outline = sc.outline || [];
   if (Array.isArray(sc.bibKeys)) state.bibKeys = sc.bibKeys;
   if (Array.isArray(sc.labels)) state.labels = sc.labels;
+  if (sc.macros && typeof sc.macros === "object") state.macros = sc.macros;
+  if (Array.isArray(sc.recentDirs)) state.recentDirs = sc.recentDirs;
+  if (sc.prefs && typeof sc.prefs === "object") applyPrefs(sc.prefs);
   state.fileMtimeMs = sc.fileMtimeMs || 0;
   state.pdfExists = Boolean(sc.pdfExists);
   state.pdfSizeBytes = sc.pdfSizeBytes || 0;
@@ -1363,6 +1485,7 @@ async function applyProjectState(sc, fetchPdf = true, forcePdfReload = false) {
 
   setEditorDoc(sc.content || "", state.activeFile);
   renderFilesAndTabs();
+  renderRecentDirs();
   renderOutline();
 
   if (!state.paperDir) {
@@ -1381,14 +1504,18 @@ async function applyProjectState(sc, fetchPdf = true, forcePdfReload = false) {
 async function switchFile(filename) {
   if (!filename || filename === state.activeFile) return;
   if (isDirty()) {
-    await saveActiveFile();
+    const saved = await saveActiveFile();
+    if (!saved) {
+      showToast("Save failed — stayed on current file");
+      return;
+    }
   }
   await loadState(state.paperDir, filename, false);
 }
 
 async function saveActiveFile() {
   if (!state.paperDir || !state.activeFile) return false;
-  setStatus("Saving...", "busy");
+  setStatus("Saving…", "busy");
   const res = await app.callServerTool({
     name: "ls_save_file",
     arguments: { paperDir: state.paperDir, filename: state.activeFile, content: state.content },
@@ -1398,6 +1525,9 @@ async function saveActiveFile() {
     state.savedContent = state.content;
     if (sc.fileMtimeMs) state.fileMtimeMs = sc.fileMtimeMs;
     if (sc.outline) state.outline = sc.outline;
+    if (Array.isArray(sc.bibKeys)) state.bibKeys = sc.bibKeys;
+    if (Array.isArray(sc.labels)) state.labels = sc.labels;
+    if (sc.macros && typeof sc.macros === "object") state.macros = sc.macros;
     renderFilesAndTabs();
     renderOutline();
     setStatus(`Saved ${sc.savedAt}`, "ok");
@@ -1410,7 +1540,7 @@ async function saveActiveFile() {
 async function createNewFile(filename) {
   const clean = filename.trim();
   if (!clean || !state.paperDir) return;
-  setStatus("Creating...", "busy");
+  setStatus("Creating…", "busy");
   const res = await app.callServerTool({
     name: "ls_create_file",
     arguments: { paperDir: state.paperDir, filename: clean },
@@ -1427,7 +1557,7 @@ async function createNewFile(filename) {
   }
 }
 
-async function compileNow() {
+async function compileNow(opts = {}) {
   if (state.compiling || !state.paperDir) {
     if (!state.paperDir) showToast("Open a LaTeX folder first");
     return;
@@ -1441,12 +1571,17 @@ async function compileNow() {
   if (isDirty()) {
     await saveActiveFile();
   }
-  setStatus("Compiling...", "busy");
+  setStatus(opts.runChktex ? "Checking…" : "Compiling…", "busy");
 
   try {
     const res = await app.callServerTool({
       name: "ls_compile",
-      arguments: { paperDir: state.paperDir, mainFile: state.mainFile },
+      arguments: {
+        paperDir: state.paperDir,
+        mainFile: state.mainFile,
+        engine: state.enginePref || "auto",
+        runChktex: Boolean(opts.runChktex),
+      },
     });
     const sc = res?.structuredContent;
     state.diagnostics = Array.isArray(sc?.diagnostics) ? sc.diagnostics : [];
@@ -1463,7 +1598,15 @@ async function compileNow() {
         sc.warningCount > 0 ? `${sc.warningCount} warn` : `Built ${secs}`,
         sc.warningCount > 0 ? "warn" : "ok"
       );
+      if (opts.runChktex && sc.warningCount > 0) {
+        state.showLogs = true;
+        state.logTab = "problems";
+        renderLogs();
+      }
       await loadPdfDocument(true);
+    } else if (sc?.busy) {
+      setStatus("Build in progress…", "busy");
+      showToast("A compile is already running");
     } else {
       // Preserve previous valid PDF on compile failure!
       setStatus(`${sc?.errorCount || 1} error${sc?.errorCount === 1 ? "" : "s"}`, "err");
@@ -1481,6 +1624,31 @@ async function compileNow() {
     btn.disabled = false;
     btn.classList.remove("is-loading");
     $("compileLabel").textContent = "Compile";
+  }
+}
+
+async function cleanAuxNow() {
+  if (!state.paperDir) {
+    showToast("Open a LaTeX folder first");
+    return;
+  }
+  try {
+    const res = await app.callServerTool({
+      name: "ls_clean_aux",
+      arguments: { paperDir: state.paperDir, mainFile: state.mainFile },
+    });
+    const sc = res?.structuredContent;
+    if (sc?.ok) {
+      showToast(
+        sc.removedCount > 0
+          ? `Cleaned ${sc.removedCount} auxiliary file${sc.removedCount === 1 ? "" : "s"}`
+          : "Already clean"
+      );
+    } else {
+      showToast(sc?.error || "Could not clean auxiliary files");
+    }
+  } catch (e) {
+    showToast(e.message || "Clean failed");
   }
 }
 
@@ -1535,7 +1703,7 @@ setInterval(async () => {
 
 async function pickFolderDialog() {
   closeAllPopovers();
-  setStatus("Picking folder...", "busy");
+  setStatus("Picking folder…", "busy");
   try {
     const res = await app.callServerTool({
       name: "ls_pick_folder",
@@ -1622,8 +1790,13 @@ function wireEvents() {
 
     if (mod && key === "s") {
       e.preventDefault();
-      if (e.shiftKey) compileNow();
-      else saveActiveFile();
+      if (e.shiftKey) {
+        compileNow();
+      } else {
+        saveActiveFile().then((ok) => {
+          if (ok && state.autoCompileOnSave) compileNow();
+        });
+      }
     } else if (mod && key === "f") {
       e.preventDefault();
       openFindBar();
@@ -1679,8 +1852,10 @@ function wireEvents() {
     const wasOpen = $("projectPopover").classList.contains("open");
     closeAllPopovers();
     if (!wasOpen) {
+      renderRecentDirs();
       $("projectPopover").classList.add("open");
       $("btnProject").classList.add("open");
+      $("btnProject").setAttribute("aria-expanded", "true");
       $("dirInput").focus();
       $("dirInput").select();
     }
@@ -1694,6 +1869,7 @@ function wireEvents() {
     if (!wasOpen) {
       $("filePopover").classList.add("open");
       $("btnFileSwitch").classList.add("open");
+      $("btnFileSwitch").setAttribute("aria-expanded", "true");
     }
   };
   $("filePopover").onclick = (e) => e.stopPropagation();
@@ -1712,32 +1888,68 @@ function wireEvents() {
     e.stopPropagation();
     const wasOpen = $("morePopover").classList.contains("open");
     closeAllPopovers();
-    if (!wasOpen) $("morePopover").classList.add("open");
+    if (!wasOpen) {
+      $("morePopover").classList.add("open");
+      $("btnMore").setAttribute("aria-expanded", "true");
+    }
   };
   $("morePopover").onclick = (e) => e.stopPropagation();
 
-  $("menuSave").onclick = () => { closeAllPopovers(); saveActiveFile(); };
+  $("menuSave").onclick = () => {
+    closeAllPopovers();
+    saveActiveFile().then((ok) => {
+      if (ok && state.autoCompileOnSave) compileNow();
+    });
+  };
   $("menuFind").onclick = () => { closeAllPopovers(); ensureCodeVisible(); openFindBar(); };
   $("menuGoto").onclick = () => { closeAllPopovers(); ensureCodeVisible(); openFindBar(":"); };
   $("menuSync").onclick = () => { closeAllPopovers(); runForwardSync(state.activeLine, state.activeCol); };
+  $("menuEngine").onclick = () => {
+    const idx = ENGINE_ORDER.indexOf(state.enginePref);
+    state.enginePref = ENGINE_ORDER[(idx + 1) % ENGINE_ORDER.length];
+    syncPrefsUI();
+    scheduleSavePrefs();
+    showToast(`Engine: ${ENGINE_LABELS[state.enginePref]}`);
+  };
+  $("menuAutoCompile").onclick = () => {
+    state.autoCompileOnSave = !state.autoCompileOnSave;
+    syncPrefsUI();
+    scheduleSavePrefs();
+    showToast(state.autoCompileOnSave ? "Auto-compile on save enabled" : "Auto-compile on save disabled");
+  };
   $("menuWrap").onclick = () => {
     closeAllPopovers();
     state.wordWrap = !state.wordWrap;
     applyWordWrap();
+    scheduleSavePrefs();
   };
   $("menuMathPreview").onclick = () => {
     closeAllPopovers();
     state.mathPreviewEnabled = !state.mathPreviewEnabled;
-    $("menuMathPreviewState").textContent = state.mathPreviewEnabled ? "On" : "Off";
+    syncPrefsUI();
     editorView.dispatch({ effects: toggleMathPreviewEffect.of(state.mathPreviewEnabled) });
+    scheduleSavePrefs();
     showToast(state.mathPreviewEnabled ? "Formula preview enabled" : "Formula preview hidden");
+  };
+  $("menuChktex").onclick = () => {
+    closeAllPopovers();
+    compileNow({ runChktex: true });
+  };
+  $("menuCleanAux").onclick = () => {
+    closeAllPopovers();
+    cleanAuxNow();
   };
   $("menuRefresh").onclick = async () => {
     closeAllPopovers();
     if (!state.paperDir) return;
     if (isDirty()) {
-      const ok = confirm("You have unsaved changes. Reload from disk and discard them?");
-      if (!ok) return;
+      const now = Date.now();
+      if (now > state.reloadConfirmUntil) {
+        state.reloadConfirmUntil = now + 5000;
+        showToast("Unsaved changes — click Reload again to discard");
+        return;
+      }
+      state.reloadConfirmUntil = 0;
     }
     await loadState(state.paperDir, state.activeFile, true);
     showToast("Reloaded from disk");
@@ -1868,8 +2080,8 @@ function wireEvents() {
   };
   $("btnPaperDim").onclick = () => {
     state.paperDim = !state.paperDim;
-    $("pdfPane").classList.toggle("paper-dim", state.paperDim);
-    $("btnPaperDim").classList.toggle("is-active", state.paperDim);
+    syncPrefsUI();
+    scheduleSavePrefs();
   };
 
   $("pdfPages").addEventListener(
@@ -1920,12 +2132,34 @@ function wireEvents() {
     }
   };
 
-  // Hairline draggable split divider (double-click resets 50/50)
+  // Hairline draggable split divider (double-click resets 50/50, arrow keys resize)
   const divider = $("splitDivider");
   divider.addEventListener("dblclick", () => {
     state.splitRatio = 0.5;
     applyLayout();
+    scheduleSavePrefs();
     if (state.zoomMode === "fit") applyZoomRelayout();
+  });
+  divider.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      state.splitRatio = Math.max(0.24, state.splitRatio - 0.04);
+      applyLayout();
+      scheduleSavePrefs();
+      if (state.zoomMode === "fit") applyZoomRelayout();
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      state.splitRatio = Math.min(0.76, state.splitRatio + 0.04);
+      applyLayout();
+      scheduleSavePrefs();
+      if (state.zoomMode === "fit") applyZoomRelayout();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      state.splitRatio = 0.5;
+      applyLayout();
+      scheduleSavePrefs();
+      if (state.zoomMode === "fit") applyZoomRelayout();
+    }
   });
   let dragging = false;
   divider.addEventListener("mousedown", (e) => {
@@ -1947,6 +2181,7 @@ function wireEvents() {
       divider.classList.remove("dragging");
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      scheduleSavePrefs();
       if (state.zoomMode === "fit") applyZoomRelayout();
     }
   });
@@ -1966,7 +2201,7 @@ function applyHostContext(ctx) {
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 }
 
-app.ontoolinput = () => setStatus("Opening...", "busy");
+app.ontoolinput = () => setStatus("Opening…", "busy");
 app.ontoolresult = (result) => {
   if (result?.structuredContent) {
     applyProjectState(result.structuredContent, true);

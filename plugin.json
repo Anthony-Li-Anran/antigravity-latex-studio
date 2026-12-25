@@ -1,7 +1,7 @@
 {
   "name": "latex-studio",
   "displayName": "LaTeX Studio",
-  "version": "3.3.0",
+  "version": "3.4.0",
   "description": "LaTeX compilation and live preview studio for Antigravity.",
   "logo": "assets/logo.svg",
   "author": {

@@ -12,15 +12,41 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import {
+  cleanAuxFiles,
+  collectProjectSymbols,
+  detectMainFile,
+  detectTexEngine,
+  extractOutline,
+  listProjectFiles,
+  parseChktexOutput,
+  parseDiagnostics,
+  resolvePaperTarget,
+  safeFilePath,
+  toRelPosix,
+} from "./lib/core.mjs";
 import { resolveSynctexPath, synctexForward, synctexReverse } from "./lib/synctex.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = "ui://latex-studio/app.html";
 const CHUNK_BYTES = 384 * 1024;
+const SERVER_VERSION = "3.4.0";
 
 const RERUN_RE =
   /Rerun to get|Label\(s\) may have changed|Citation .* undefined|There were undefined references|Table widths have changed|Please \(re\)run/i;
+
+const DEFAULT_PREFS = {
+  wordWrap: true,
+  mathPreviewEnabled: true,
+  paperDim: false,
+  splitRatio: 0.48,
+  enginePref: "auto", // auto | pdflatex | xelatex | lualatex
+  autoCompileOnSave: false,
+};
+
+const VALID_ENGINES = new Set(["auto", "pdflatex", "xelatex", "lualatex"]);
+const compileLocks = new Map();
 
 function getTexSearchDirs() {
   const seen = new Set();
@@ -103,21 +129,79 @@ function resolveDataDir() {
 const DATA_DIR = resolveDataDir();
 const STATE_FILE = path.join(DATA_DIR, "state.json");
 
+function sanitizePrefs(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const split = Number(src.splitRatio);
+  const enginePref = VALID_ENGINES.has(String(src.enginePref || "")) ? String(src.enginePref) : DEFAULT_PREFS.enginePref;
+  return {
+    wordWrap: typeof src.wordWrap === "boolean" ? src.wordWrap : DEFAULT_PREFS.wordWrap,
+    mathPreviewEnabled:
+      typeof src.mathPreviewEnabled === "boolean" ? src.mathPreviewEnabled : DEFAULT_PREFS.mathPreviewEnabled,
+    paperDim: typeof src.paperDim === "boolean" ? src.paperDim : DEFAULT_PREFS.paperDim,
+    splitRatio: Number.isFinite(split) ? Math.max(0.24, Math.min(0.76, split)) : DEFAULT_PREFS.splitRatio,
+    enginePref,
+    autoCompileOnSave:
+      typeof src.autoCompileOnSave === "boolean" ? src.autoCompileOnSave : DEFAULT_PREFS.autoCompileOnSave,
+  };
+}
+
+function sanitizeRecentDirs(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !item.trim()) continue;
+    const abs = path.resolve(item.trim());
+    const key = process.platform === "win32" ? abs.toLowerCase() : abs;
+    if (seen.has(key)) continue;
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) {
+        seen.add(key);
+        out.push(abs);
+      }
+    } catch {}
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
 function loadPersistedState() {
   try {
     if (fs.existsSync(STATE_FILE)) {
-      return JSON.parse(fs.readFileSync(STATE_FILE, "utf-8")) || {};
+      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf-8")) || {};
+      return {
+        lastPaperDir: typeof parsed.lastPaperDir === "string" ? parsed.lastPaperDir : "",
+        recentDirs: sanitizeRecentDirs(parsed.recentDirs),
+        prefs: sanitizePrefs(parsed.prefs),
+      };
     }
   } catch {}
-  return {};
+  return { lastPaperDir: "", recentDirs: [], prefs: { ...DEFAULT_PREFS } };
 }
 
 function savePersistedState(patch) {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    const next = { ...loadPersistedState(), ...patch };
-    fs.writeFileSync(STATE_FILE, JSON.stringify(next, null, 2), "utf-8");
-  } catch {}
+    const prev = loadPersistedState();
+    const next = {
+      lastPaperDir: patch.lastPaperDir !== undefined ? String(patch.lastPaperDir || "") : prev.lastPaperDir,
+      recentDirs: patch.recentDirs !== undefined ? sanitizeRecentDirs(patch.recentDirs) : prev.recentDirs,
+      prefs: patch.prefs !== undefined ? sanitizePrefs({ ...prev.prefs, ...patch.prefs }) : prev.prefs,
+    };
+    const tmpFile = path.join(DATA_DIR, `state.json.${process.pid}.${Date.now()}.tmp`);
+    fs.writeFileSync(tmpFile, JSON.stringify(next, null, 2), "utf-8");
+    fs.renameSync(tmpFile, STATE_FILE);
+    return next;
+  } catch {
+    return loadPersistedState();
+  }
+}
+
+function recordRecentDir(dir) {
+  const abs = path.resolve(dir);
+  const prev = loadPersistedState();
+  const nextRecent = [abs, ...prev.recentDirs].slice(0, 12);
+  return savePersistedState({ lastPaperDir: abs, recentDirs: nextRecent });
 }
 
 function resolveBinary(exe) {
@@ -139,371 +223,20 @@ function binPath(exe) {
   return resolveBinary(exe) || exe;
 }
 
-function resolvePaperDir(inputDir) {
-  const explicit = inputDir && String(inputDir).trim();
-  if (explicit) return path.resolve(explicit);
+function resolvePaperDirAndFile(inputPath, activeFile = "") {
+  const target = resolvePaperTarget(inputPath, activeFile);
+  if (target.paperDir) return target;
   const envDir = process.env.LATEX_STUDIO_DIR && process.env.LATEX_STUDIO_DIR.trim();
-  if (envDir) return path.resolve(envDir);
+  if (envDir) return resolvePaperTarget(envDir, target.activeFile);
   const saved = loadPersistedState();
-  if (saved.lastPaperDir && typeof saved.lastPaperDir === "string" && fs.existsSync(saved.lastPaperDir)) {
-    return path.resolve(saved.lastPaperDir);
+  if (saved.lastPaperDir && fs.existsSync(saved.lastPaperDir)) {
+    return { paperDir: path.resolve(saved.lastPaperDir), activeFile: target.activeFile };
   }
-  return "";
+  return { paperDir: "", activeFile: "" };
 }
 
-function toRelPosix(paperDir, targetPath) {
-  const rel = path.relative(path.resolve(paperDir), path.resolve(targetPath));
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
-  return rel.replace(/\\/g, "/");
-}
-
-function safeFilePath(paperDir, relPath) {
-  const raw = String(relPath || "").trim().replace(/\\/g, "/");
-  if (!raw || raw.startsWith("/") || /^[a-zA-Z]:/.test(raw) || raw.includes("\0")) {
-    throw new Error(`Invalid file path: ${relPath}`);
-  }
-  const root = path.resolve(paperDir);
-  const full = path.resolve(root, raw);
-  const rel = path.relative(root, full);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(`Path escapes project directory: ${relPath}`);
-  }
-  return full;
-}
-
-const IGNORED_DIRS = new Set([
-  "node_modules",
-  ".git",
-  ".svn",
-  "build",
-  "dist",
-  "__pycache__",
-  ".venv",
-]);
-const PROJECT_EXTS = new Set([".tex", ".bib", ".sty", ".cls", ".bst"]);
-
-function discoverIncludedFiles(paperDir, startFile, knownSet, visited = new Set()) {
-  if (!startFile || visited.has(startFile)) return;
-  visited.add(startFile);
-  let full;
-  try {
-    full = safeFilePath(paperDir, startFile);
-    if (!fs.existsSync(full)) return;
-  } catch {
-    return;
-  }
-  let text = "";
-  try {
-    text = fs.readFileSync(full, "utf-8");
-  } catch {
-    return;
-  }
-  const stripped = text.replace(/(^|[^\\])%.*/gm, "$1");
-  const incRe = /\\(?:input|include|subfile|addbibresource|bibliography)\s*(?:\[[^\]]*\])?\{([^}]+)\}/g;
-  let m;
-  while ((m = incRe.exec(stripped)) !== null) {
-    const rawList = m[1].split(",").map((s) => s.trim()).filter(Boolean);
-    const isBib = m[0].startsWith("\\bibliography") || m[0].startsWith("\\addbibresource");
-    for (const raw of rawList) {
-      const candidates = isBib
-        ? [raw, raw.endsWith(".bib") ? raw : `${raw}.bib`]
-        : [raw, raw.endsWith(".tex") ? raw : `${raw}.tex`];
-      for (const cand of candidates) {
-        try {
-          const absCand = path.resolve(path.dirname(full), cand);
-          if (fs.existsSync(absCand) && fs.statSync(absCand).isFile()) {
-            const rel = toRelPosix(paperDir, absCand);
-            if (rel && !rel.startsWith(".")) {
-              knownSet.add(rel);
-              if (rel.endsWith(".tex")) {
-                discoverIncludedFiles(paperDir, rel, knownSet, visited);
-              }
-            }
-            break;
-          }
-          // Also check relative to paperDir root
-          const absRoot = path.resolve(paperDir, cand);
-          if (fs.existsSync(absRoot) && fs.statSync(absRoot).isFile()) {
-            const rel = toRelPosix(paperDir, absRoot);
-            if (rel && !rel.startsWith(".")) {
-              knownSet.add(rel);
-              if (rel.endsWith(".tex")) {
-                discoverIncludedFiles(paperDir, rel, knownSet, visited);
-              }
-            }
-            break;
-          }
-        } catch {}
-      }
-    }
-  }
-}
-
-function listProjectFiles(paperDir, maxDepth = 5) {
-  if (!paperDir || !fs.existsSync(paperDir)) return [];
-  const fileSet = new Set();
-
-  function walk(dir, prefix, depth) {
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of entries) {
-      if (
-        ent.name.startsWith(".") ||
-        ent.name.startsWith("_studio_page") ||
-        ent.name.startsWith("example_")
-      ) {
-        continue;
-      }
-      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
-      if (ent.isDirectory()) {
-        if (depth < maxDepth && !IGNORED_DIRS.has(ent.name) && !ent.name.startsWith("_minted")) {
-          walk(path.join(dir, ent.name), rel, depth + 1);
-        }
-      } else if (ent.isFile()) {
-        if (PROJECT_EXTS.has(path.extname(ent.name).toLowerCase())) {
-          fileSet.add(rel);
-        }
-      }
-    }
-  }
-
-  walk(paperDir, "", 0);
-  const initialMain = detectMainFile(paperDir, Array.from(fileSet));
-  if (initialMain) {
-    discoverIncludedFiles(paperDir, initialMain, fileSet);
-  }
-
-  return Array.from(fileSet).sort((a, b) => {
-    const rank = (x) => {
-      if (x === "main.tex") return 0;
-      if (x.endsWith(".tex") && !x.includes("/")) return 1;
-      if (x.endsWith(".tex")) return 2;
-      if (x.endsWith(".bib")) return 3;
-      if (x.endsWith(".sty") || x.endsWith(".cls")) return 4;
-      return 5;
-    };
-    return rank(a) - rank(b) || a.localeCompare(b);
-  });
-}
-
-function detectRootFromDirectives(paperDir, relFile) {
-  if (!relFile || !paperDir) return null;
-  try {
-    const full = safeFilePath(paperDir, relFile);
-    if (!fs.existsSync(full)) return null;
-    const head = fs.readFileSync(full, "utf-8").slice(0, 4096);
-    const rootM = head.match(/^%\s*!TEX\s+root\s*=\s*(.+)$/im);
-    if (rootM) {
-      const absRoot = path.resolve(path.dirname(full), rootM[1].trim());
-      if (fs.existsSync(absRoot)) {
-        const rel = toRelPosix(paperDir, absRoot);
-        if (rel) return rel;
-      }
-    }
-    const subM = head.match(/\\documentclass\s*\[([^\]]+)\]\s*\{subfiles\}/i);
-    if (subM) {
-      const absRoot = path.resolve(path.dirname(full), subM[1].trim());
-      if (fs.existsSync(absRoot)) {
-        const rel = toRelPosix(paperDir, absRoot);
-        if (rel) return rel;
-      }
-    }
-  } catch {}
-  return null;
-}
-
-function detectMainFile(paperDir, files, preferredFile = "") {
-  if (preferredFile) {
-    const directed = detectRootFromDirectives(paperDir, preferredFile);
-    if (directed) return directed;
-  }
-  if (files.includes("main.tex")) return "main.tex";
-  const texFiles = files.filter((f) => f.endsWith(".tex"));
-  for (const f of texFiles) {
-    try {
-      const head = fs.readFileSync(path.join(paperDir, f), "utf-8").slice(0, 4096);
-      if (/\\documentclass(\[[^\]]*\])?\{/.test(head) && !/\\documentclass\[[^\]]*\]\{subfiles\}/i.test(head)) {
-        return f;
-      }
-    } catch {}
-  }
-  return texFiles[0] || "main.tex";
-}
-
-function cleanLatexTitle(raw) {
-  return raw
-    .replace(/\\(?:texttt|textbf|textit|emph|mathrm|mathcal|textsc)\{([^}]*)\}/g, "$1")
-    .replace(/\\texorpdfstring\{([^}]*)\}\{[^}]*\}/g, "$1")
-    .replace(/\\[a-zA-Z]+\*?/g, "")
-    .replace(/[{}]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function extractOutline(texContent) {
-  const lines = texContent.split(/\r?\n/);
-  const outline = [];
-  const secRe = /\\(part|chapter|section|subsection|subsubsection)\*?(?:\[[^\]]*\])?\{([^}]+)\}/;
-  const absRe = /\\begin\{abstract\}/;
-  const appRe = /\\appendix\b/;
-
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i];
-    const line = raw.replace(/(^|[^\\])%.*/, "$1");
-    if (absRe.test(line)) {
-      outline.push({ level: 1, title: "Abstract", line: i + 1, kind: "abstract" });
-      continue;
-    }
-    if (appRe.test(line)) {
-      outline.push({ level: 1, title: "Appendix", line: i + 1, kind: "appendix" });
-      continue;
-    }
-    const m = line.match(secRe);
-    if (m) {
-      const kind = m[1];
-      const level =
-        kind === "part" || kind === "chapter" || kind === "section" ? 1 : kind === "subsection" ? 2 : 3;
-      outline.push({
-        level,
-        title: cleanLatexTitle(m[2]) || m[2].trim(),
-        line: i + 1,
-        kind,
-      });
-    }
-  }
-  return outline;
-}
-
-function normalizeDiagnosticFile(rawFile, paperDir, fallbackFile) {
-  if (!rawFile) return fallbackFile || "";
-  const clean = String(rawFile).trim().replace(/\\/g, "/").replace(/^\.\//, "");
-  if (!paperDir) return clean;
-  try {
-    const abs = path.isAbsolute(clean) ? path.resolve(clean) : path.resolve(paperDir, clean);
-    const rel = toRelPosix(paperDir, abs);
-    return rel || clean;
-  } catch {
-    return clean;
-  }
-}
-
-function parseDiagnostics(logText, paperDir, mainFile) {
-  const lines = String(logText || "").split(/\r?\n/);
-  const items = [];
-  const seen = new Set();
-
-  const pushItem = (item) => {
-    const normalized = {
-      ...item,
-      file: normalizeDiagnosticFile(item.file, paperDir, mainFile),
-    };
-    const key = `${normalized.severity}:${normalized.file}:${normalized.line ?? ""}:${normalized.message}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    items.push(normalized);
-  };
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-
-    // File-line-error format: "./sections/intro.tex:142: Undefined control sequence."
-    const fle = line.match(/^([^:\r\n]*?\.(?:tex|sty|cls|bib)):(\d+):\s+(.+)$/);
-    if (fle) {
-      let detail = "";
-      for (let j = i + 1; j < Math.min(i + 5, lines.length); j++) {
-        const lm = lines[j].match(/^l\.(\d+)\s*(.*)$/);
-        if (lm) {
-          detail = lm[2].trim();
-          break;
-        }
-      }
-      pushItem({
-        severity: "error",
-        file: fle[1],
-        line: Number(fle[2]),
-        message: fle[3].trim(),
-        detail,
-      });
-      continue;
-    }
-
-    // Fatal LaTeX error: "! <message>" followed within a few lines by "l.<num> <context>"
-    if (line.startsWith("! ")) {
-      const msg = line.slice(2).trim();
-      let errLine = null;
-      let detail = "";
-      for (let j = i + 1; j < Math.min(i + 8, lines.length); j++) {
-        const lm = lines[j].match(/^l\.(\d+)\s*(.*)$/);
-        if (lm) {
-          errLine = Number(lm[1]);
-          detail = lm[2].trim();
-          break;
-        }
-      }
-      pushItem({ severity: "error", file: mainFile, message: msg, line: errLine, detail });
-      continue;
-    }
-
-    // Overfull \hbox
-    const overfull = line.match(/Overfull \\hbox \(([^)]+)\).*lines?\s+(\d+)/);
-    if (overfull) {
-      pushItem({
-        severity: "warning",
-        file: mainFile,
-        message: `Overfull \\hbox (${overfull[1]})`,
-        line: Number(overfull[2]),
-      });
-      continue;
-    }
-
-    // LaTeX / Package / Class warnings
-    if (/^(LaTeX|Package\s+\S+|Class\s+\S+)\s+Warning:/.test(line)) {
-      let fullMsg = line.trim();
-      if (i + 1 < lines.length && /^\s{2,}\S/.test(lines[i + 1])) {
-        fullMsg += " " + lines[i + 1].trim();
-      }
-      const lm = fullMsg.match(/on input line (\d+)/i);
-      pushItem({
-        severity: "warning",
-        file: mainFile,
-        message: fullMsg.replace(/\s+/g, " "),
-        line: lm ? Number(lm[1]) : null,
-      });
-      continue;
-    }
-
-    // Undefined citations/references
-    if (/Undefined|Multiply defined|There were undefined/i.test(line) && !line.startsWith("(")) {
-      const lm = line.match(/on input line (\d+)/i);
-      pushItem({
-        severity: "warning",
-        file: mainFile,
-        message: line.trim(),
-        line: lm ? Number(lm[1]) : null,
-      });
-    }
-  }
-
-  return items.slice(0, 80);
-}
-
-function detectTexEngine(paperDir, mainFile) {
-  try {
-    const head = fs.readFileSync(path.join(paperDir, mainFile), "utf-8").slice(0, 12288);
-    const progM = head.match(/^%\s*!TEX\s+program\s*=\s*(pdflatex|xelatex|lualatex)\b/im);
-    if (progM) return progM[1].toLowerCase();
-    if (/\\usepackage(\[[^\]]*\])?\{[^}]*(xeCJK|fontspec|ctex|polyglossia)[^}]*\}/.test(head)) {
-      return "xelatex";
-    }
-    if (/\\usepackage(\[[^\]]*\])?\{[^}]*(luacode|luatexbase|luamplib)[^}]*\}/.test(head)) {
-      return "lualatex";
-    }
-  } catch {}
-  return "pdflatex";
+function resolvePaperDir(inputDir) {
+  return resolvePaperDirAndFile(inputDir).paperDir;
 }
 
 function getFileStat(p) {
@@ -530,206 +263,200 @@ async function runChktexLint(paperDir, mainFile) {
   }
 }
 
-function parseChktexOutput(stdout, paperDir, mainFile) {
-  const items = [];
-  for (const line of String(stdout || "").split(/\r?\n/)) {
-    const m = line.match(/^(.+?):(\d+):(.+)$/);
-    if (!m) continue;
-    items.push({
-      severity: "warning",
-      file: normalizeDiagnosticFile(m[1], paperDir, mainFile),
-      line: Number(m[2]),
-      message: `[chktex] ${m[3].trim()}`,
-    });
-    if (items.length >= 25) break;
-  }
-  return items;
-}
-
-async function runCompile(paperDir, requestedMain = "main.tex", opts = {}) {
-  const startedAt = Date.now();
-  const files = listProjectFiles(paperDir);
-  const mainFile = detectMainFile(paperDir, files, requestedMain) || requestedMain || "main.tex";
+function getPdfPathForMain(paperDir, mainFile) {
   const mainBase = path.basename(mainFile).replace(/\.tex$/i, "");
   const mainDirRel = path.dirname(mainFile);
   const buildDir = mainDirRel && mainDirRel !== "." ? path.join(paperDir, mainDirRel) : paperDir;
-  const mainFileName = path.basename(mainFile);
-  const engine = opts.engine || detectTexEngine(paperDir, mainFile);
-  const engineArgs = ["-synctex=1", "-interaction=nonstopmode", "-file-line-error", mainFileName];
-
-  const runStep = async (cmd, args) => {
-    try {
-      const { stdout, stderr } = await execFileAsync(binPath(cmd), args, {
-        cwd: buildDir,
-        env: getTexEnv(),
-        timeout: 120000,
-        maxBuffer: 25 * 1024 * 1024,
-      });
-      return { ok: true, out: `${stdout || ""}\n${stderr || ""}` };
-    } catch (err) {
-      return { ok: false, out: `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}` };
-    }
-  };
-
-  let passes = 0;
-  let bibTool = null;
-  let bibOut = "";
-
-  // Pass 1
-  const s1 = await runStep(engine, engineArgs);
-  passes = 1;
-  let finalLog = s1.out || "";
-  let diagnostics = parseDiagnostics(finalLog, paperDir, mainFile);
-  const p1Errors = diagnostics.filter((d) => d.severity === "error").length;
-  const p1Fatal = !s1.ok && (p1Errors > 0 || finalLog.split(/\r?\n/).some((l) => l.startsWith("! ")));
-
-  // Only run bibliography & extra passes when Pass 1 didn't hit a fatal error
-  if (!p1Fatal) {
-    const bcfPath = path.join(buildDir, `${mainBase}.bcf`);
-    const auxPath = path.join(buildDir, `${mainBase}.aux`);
-    const hasBibFile = files.some((f) => f.endsWith(".bib"));
-    let ranBib = false;
-
-    if (fs.existsSync(bcfPath)) {
-      const sb = await runStep("biber", [mainBase]);
-      bibTool = "biber";
-      bibOut = sb.out;
-      ranBib = true;
-    } else if (hasBibFile && fs.existsSync(auxPath)) {
-      let auxHasBib = false;
-      try {
-        auxHasBib = /\\bibdata\{/.test(fs.readFileSync(auxPath, "utf-8"));
-      } catch {}
-      if (auxHasBib) {
-        const sb = await runStep("bibtex", [mainBase]);
-        bibTool = "bibtex";
-        bibOut = sb.out;
-        ranBib = true;
-      }
-    }
-
-    const needPass2 = ranBib || RERUN_RE.test(finalLog);
-    if (needPass2) {
-      const s2 = await runStep(engine, engineArgs);
-      passes = 2;
-      finalLog = s2.out || finalLog;
-      diagnostics = parseDiagnostics(finalLog, paperDir, mainFile);
-      const p2Errors = diagnostics.filter((d) => d.severity === "error").length;
-      const p2Fatal = !s2.ok && (p2Errors > 0 || finalLog.split(/\r?\n/).some((l) => l.startsWith("! ")));
-
-      const needPass3 = !p2Fatal && (ranBib || RERUN_RE.test(finalLog));
-      if (needPass3) {
-        const s3 = await runStep(engine, engineArgs);
-        passes = 3;
-        finalLog = s3.out || finalLog;
-        diagnostics = parseDiagnostics(finalLog, paperDir, mainFile);
-      }
-    }
-  }
-
-  if (opts.runChktex) {
-    const lintItems = await runChktexLint(paperDir, mainFile);
-    diagnostics = [...diagnostics, ...lintItems].slice(0, 100);
-  }
-
-  const pdfPath = path.join(buildDir, `${mainBase}.pdf`);
-  const pdfStat = getFileStat(pdfPath);
-  const synctexExists = Boolean(resolveSynctexPath(pdfPath));
-  const errorCount = diagnostics.filter((d) => d.severity === "error").length;
-  const warningCount = diagnostics.filter((d) => d.severity === "warning").length;
-  const hasFatal = errorCount > 0 || finalLog.split(/\r?\n/).some((l) => l.startsWith("! "));
-
-  const logLines = finalLog.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  const logTail = [
-    `--- ${engine} (${passes} pass${passes > 1 ? "es" : ""}${bibTool ? ` + ${bibTool}` : ""}) ---`,
-    bibOut ? `\n[${bibTool}]\n${bibOut.trim().split(/\r?\n/).slice(-14).join("\n")}\n` : "",
-    logLines.slice(-75).join("\n"),
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  return {
-    success: pdfStat.exists && !hasFatal,
-    pdfExists: pdfStat.exists,
-    pdfMtimeMs: pdfStat.mtimeMs,
-    pdfSizeBytes: pdfStat.size,
-    synctexExists,
-    engine,
-    bibTool,
-    passes,
-    mainFile,
-    errorCount,
-    warningCount,
-    diagnostics,
-    logTail,
-    durationMs: Date.now() - startedAt,
-    timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
-  };
+  return path.join(buildDir, `${mainBase}.pdf`);
 }
 
-function collectProjectSymbols(paperDir, files) {
-  const bibKeys = [];
-  const seenBib = new Set();
-  const labels = [];
-  const seenLabels = new Set();
+async function runCompile(paperDir, requestedMain = "main.tex", opts = {}) {
+  const lockKey = process.platform === "win32" ? path.resolve(paperDir).toLowerCase() : path.resolve(paperDir);
+  if (compileLocks.get(lockKey)) {
+    const existingMain = requestedMain || "main.tex";
+    const pdfStat = getFileStat(getPdfPathForMain(paperDir, existingMain));
+    return {
+      success: false,
+      busy: true,
+      pdfExists: pdfStat.exists,
+      pdfMtimeMs: pdfStat.mtimeMs,
+      pdfSizeBytes: pdfStat.size,
+      synctexExists: pdfStat.exists && Boolean(resolveSynctexPath(getPdfPathForMain(paperDir, existingMain))),
+      engine: opts.engine && opts.engine !== "auto" ? opts.engine : "pdflatex",
+      bibTool: null,
+      passes: 0,
+      mainFile: existingMain,
+      errorCount: 1,
+      warningCount: 0,
+      diagnostics: [
+        {
+          severity: "warning",
+          file: existingMain,
+          line: null,
+          message: "Another compile is already running for this project. Please wait for it to finish.",
+        },
+      ],
+      logTail: "Compile skipped: a build is already in progress for this folder.",
+      durationMs: 0,
+      timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+    };
+  }
 
-  for (const rel of files) {
-    let full;
-    try {
-      full = safeFilePath(paperDir, rel);
-      if (!fs.existsSync(full)) continue;
-    } catch {
-      continue;
+  compileLocks.set(lockKey, true);
+  try {
+    const startedAt = Date.now();
+    const files = listProjectFiles(paperDir);
+    const mainFile = detectMainFile(paperDir, files, requestedMain) || requestedMain || "main.tex";
+    const mainBase = path.basename(mainFile).replace(/\.tex$/i, "");
+    const mainDirRel = path.dirname(mainFile);
+    const buildDir = mainDirRel && mainDirRel !== "." ? path.join(paperDir, mainDirRel) : paperDir;
+    const mainFileName = path.basename(mainFile);
+    const requestedEngine = opts.engine && opts.engine !== "auto" ? String(opts.engine).toLowerCase() : "";
+    const engine =
+      requestedEngine && VALID_ENGINES.has(requestedEngine) && requestedEngine !== "auto"
+        ? requestedEngine
+        : detectTexEngine(paperDir, mainFile);
+
+    const engineBin = resolveBinary(engine);
+    if (!engineBin) {
+      const pdfPath = path.join(buildDir, `${mainBase}.pdf`);
+      const pdfStat = getFileStat(pdfPath);
+      const helpMsg =
+        `TeX engine '${engine}' was not found on PATH. Install TeX Live, MacTeX, MiKTeX, or TinyTeX — or set LATEX_STUDIO_TEX_BIN to your TeX bin directory — then run latex_doctor to verify.`;
+      return {
+        success: false,
+        pdfExists: pdfStat.exists,
+        pdfMtimeMs: pdfStat.mtimeMs,
+        pdfSizeBytes: pdfStat.size,
+        synctexExists: pdfStat.exists && Boolean(resolveSynctexPath(pdfPath)),
+        engine,
+        bibTool: null,
+        passes: 0,
+        mainFile,
+        errorCount: 1,
+        warningCount: 0,
+        diagnostics: [{ severity: "error", file: mainFile, line: null, message: helpMsg }],
+        logTail: helpMsg,
+        durationMs: Date.now() - startedAt,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+      };
     }
-    const lower = rel.toLowerCase();
-    if (lower.endsWith(".bib") && bibKeys.length < 600) {
-      let text = "";
+
+    const engineArgs = ["-synctex=1", "-interaction=nonstopmode", "-file-line-error", mainFileName];
+
+    const runStep = async (cmd, args) => {
       try {
-        text = fs.readFileSync(full, "utf-8");
-      } catch {
-        continue;
-      }
-      const entryRe = /@\s*[a-zA-Z]+\s*\{\s*([^,\s]+)\s*,([\s\S]*?)(?=\n\s*@|\s*$)/g;
-      let m;
-      while ((m = entryRe.exec(text)) !== null && bibKeys.length < 600) {
-        const key = m[1].trim();
-        if (!key || seenBib.has(key)) continue;
-        seenBib.add(key);
-        const body = m[2] || "";
-        const titleM = body.match(/\btitle\s*=\s*(?:\{([\s\S]*?)\}|"([\s\S]*?)")/i);
-        const authorM = body.match(/\bauthor\s*=\s*(?:\{([\s\S]*?)\}|"([\s\S]*?)")/i);
-        const yearM = body.match(/\byear\s*=\s*(?:\{?\s*(\d{4})\s*\}?|"(\d{4})")/i);
-        const cleanVal = (s) => String(s || "").replace(/[{}]/g, "").replace(/\s+/g, " ").trim().slice(0, 120);
-        bibKeys.push({
-          key,
-          title: cleanVal(titleM?.[1] || titleM?.[2] || ""),
-          author: cleanVal(authorM?.[1] || authorM?.[2] || "").split(" and ")[0] || "",
-          year: yearM?.[1] || yearM?.[2] || "",
+        const { stdout, stderr } = await execFileAsync(binPath(cmd), args, {
+          cwd: buildDir,
+          env: getTexEnv(),
+          timeout: 120000,
+          maxBuffer: 25 * 1024 * 1024,
         });
+        return { ok: true, out: `${stdout || ""}\n${stderr || ""}` };
+      } catch (err) {
+        return { ok: false, out: `${err.stdout || ""}\n${err.stderr || ""}\n${err.message || ""}` };
       }
-    } else if (lower.endsWith(".tex") && labels.length < 800) {
-      let text = "";
-      try {
-        text = fs.readFileSync(full, "utf-8");
-      } catch {
-        continue;
-      }
-      const lines = text.split(/\r?\n/);
-      const lblRe = /\\label\{([^}]+)\}/g;
-      for (let i = 0; i < lines.length && labels.length < 800; i++) {
-        const clean = lines[i].replace(/(^|[^\\])%.*/, "$1");
-        let m;
-        while ((m = lblRe.exec(clean)) !== null) {
-          const label = m[1].trim();
-          if (label && !seenLabels.has(label)) {
-            seenLabels.add(label);
-            labels.push({ label, file: rel, line: i + 1 });
-          }
+    };
+
+    let passes = 0;
+    let bibTool = null;
+    let bibOut = "";
+
+    // Pass 1
+    const s1 = await runStep(engine, engineArgs);
+    passes = 1;
+    let finalLog = s1.out || "";
+    let diagnostics = parseDiagnostics(finalLog, paperDir, mainFile, "");
+    const p1Errors = diagnostics.filter((d) => d.severity === "error").length;
+    const p1Fatal = !s1.ok && (p1Errors > 0 || finalLog.split(/\r?\n/).some((l) => l.startsWith("! ")));
+
+    // Only run bibliography & extra passes when Pass 1 didn't hit a fatal error
+    if (!p1Fatal) {
+      const bcfPath = path.join(buildDir, `${mainBase}.bcf`);
+      const auxPath = path.join(buildDir, `${mainBase}.aux`);
+      const hasBibFile = files.some((f) => f.endsWith(".bib"));
+      let ranBib = false;
+
+      if (fs.existsSync(bcfPath) && resolveBinary("biber")) {
+        const sb = await runStep("biber", [mainBase]);
+        bibTool = "biber";
+        bibOut = sb.out;
+        ranBib = true;
+      } else if (hasBibFile && fs.existsSync(auxPath) && resolveBinary("bibtex")) {
+        let auxHasBib = false;
+        try {
+          auxHasBib = /\\bibdata\{/.test(fs.readFileSync(auxPath, "utf-8"));
+        } catch {}
+        if (auxHasBib) {
+          const sb = await runStep("bibtex", [mainBase]);
+          bibTool = "bibtex";
+          bibOut = sb.out;
+          ranBib = true;
         }
       }
+
+      const needPass2 = ranBib || RERUN_RE.test(finalLog);
+      if (needPass2) {
+        const s2 = await runStep(engine, engineArgs);
+        passes = 2;
+        finalLog = s2.out || finalLog;
+        diagnostics = parseDiagnostics(finalLog, paperDir, mainFile, bibOut);
+        const p2Errors = diagnostics.filter((d) => d.severity === "error").length;
+        const p2Fatal = !s2.ok && (p2Errors > 0 || finalLog.split(/\r?\n/).some((l) => l.startsWith("! ")));
+
+        const needPass3 = !p2Fatal && (ranBib || RERUN_RE.test(finalLog));
+        if (needPass3) {
+          const s3 = await runStep(engine, engineArgs);
+          passes = 3;
+          finalLog = s3.out || finalLog;
+          diagnostics = parseDiagnostics(finalLog, paperDir, mainFile, bibOut);
+        }
+      } else {
+        diagnostics = parseDiagnostics(finalLog, paperDir, mainFile, bibOut);
+      }
     }
+
+    if (opts.runChktex) {
+      const lintItems = await runChktexLint(paperDir, mainFile);
+      diagnostics = [...diagnostics, ...lintItems].slice(0, 100);
+    }
+
+    const pdfPath = path.join(buildDir, `${mainBase}.pdf`);
+    const pdfStat = getFileStat(pdfPath);
+    const synctexExists = Boolean(resolveSynctexPath(pdfPath));
+    const errorCount = diagnostics.filter((d) => d.severity === "error").length;
+    const warningCount = diagnostics.filter((d) => d.severity === "warning").length;
+    const hasFatal = errorCount > 0 || finalLog.split(/\r?\n/).some((l) => l.startsWith("! "));
+
+    const logLines = finalLog.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const logTail = [
+      `--- ${engine} (${passes} pass${passes > 1 ? "es" : ""}${bibTool ? ` + ${bibTool}` : ""}) ---`,
+      bibOut ? `\n[${bibTool}]\n${bibOut.trim().split(/\r?\n/).slice(-14).join("\n")}\n` : "",
+      logLines.slice(-75).join("\n"),
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    return {
+      success: pdfStat.exists && !hasFatal,
+      pdfExists: pdfStat.exists,
+      pdfMtimeMs: pdfStat.mtimeMs,
+      pdfSizeBytes: pdfStat.size,
+      synctexExists,
+      engine,
+      bibTool,
+      passes,
+      mainFile,
+      errorCount,
+      warningCount,
+      diagnostics,
+      logTail,
+      durationMs: Date.now() - startedAt,
+      timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+    };
+  } finally {
+    compileLocks.delete(lockKey);
   }
-  return { bibKeys, labels };
 }
 
 function findPythonBinary() {
@@ -765,10 +492,13 @@ async function pickFolderWithPython(pyBin, safeInit) {
     "    except Exception: pass",
     "root = tk.Tk()",
     "root.withdraw()",
+    "root.lift()",
     "root.attributes('-topmost', True)",
+    "root.update()",
     "init = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None",
     "folder = filedialog.askdirectory(parent=root, title='Select LaTeX paper folder', initialdir=init, mustexist=True)",
-    "root.destroy()",
+    "try: root.destroy()",
+    "except Exception: pass",
     "if folder:",
     "    sys.stdout.buffer.write(json.dumps({'folder': os.path.normpath(folder), 'file': ''}).encode('utf-8'))",
   ].join("\n");
@@ -839,7 +569,7 @@ async function pickFolderNative(initialDir = "") {
     throw new Error("No folder dialog utility found. Install zenity, kdialog, or python3-tk.");
   }
 
-  // Windows: Python Tk invokes native Win11 IFileOpenDialog (FOS_PICKFOLDERS)
+  // Windows: Python Tk invokes native Explorer IFileOpenDialog (FOS_PICKFOLDERS)
   if (process.platform === "win32") {
     const pyBin = findPythonBinary();
     if (pyBin) {
@@ -850,7 +580,6 @@ async function pickFolderNative(initialDir = "") {
       }
     }
 
-    // Fallback: modern WPF OpenFileDialog (ValidateNames=$true preserves Win11 Explorer UI)
     const escInit = safeInit.replace(/'/g, "''");
     const psScript = [
       "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
@@ -888,15 +617,10 @@ async function pickFolderNative(initialDir = "") {
   throw new Error(`Unsupported platform: ${process.platform}`);
 }
 
-function getPdfPathForMain(paperDir, mainFile) {
-  const mainBase = path.basename(mainFile).replace(/\.tex$/i, "");
-  const mainDirRel = path.dirname(mainFile);
-  const buildDir = mainDirRel && mainDirRel !== "." ? path.join(paperDir, mainDirRel) : paperDir;
-  return path.join(buildDir, `${mainBase}.pdf`);
-}
+async function buildState(paperDirInput, activeFileInput) {
+  const { paperDir: dir, activeFile } = resolvePaperDirAndFile(paperDirInput, activeFileInput);
+  let persisted = loadPersistedState();
 
-async function buildState(paperDirInput, activeFile) {
-  const dir = resolvePaperDir(paperDirInput);
   if (!dir) {
     return {
       paperDir: "",
@@ -907,6 +631,11 @@ async function buildState(paperDirInput, activeFile) {
       activeFile: "",
       content: "",
       outline: [],
+      bibKeys: [],
+      labels: [],
+      macros: {},
+      recentDirs: persisted.recentDirs,
+      prefs: persisted.prefs,
       fileMtimeMs: 0,
       pdfExists: false,
       pdfMtimeMs: 0,
@@ -914,9 +643,10 @@ async function buildState(paperDirInput, activeFile) {
       synctexExists: false,
     };
   }
+
   const exists = fs.existsSync(dir);
   if (exists) {
-    savePersistedState({ lastPaperDir: dir });
+    persisted = recordRecentDir(dir);
   }
   const files = exists ? listProjectFiles(dir) : [];
   const mainFile = exists ? detectMainFile(dir, files, activeFile) : "main.tex";
@@ -937,7 +667,9 @@ async function buildState(paperDirInput, activeFile) {
   const pdfPath = getPdfPathForMain(dir, mainFile);
   const pdfStat = exists ? getFileStat(pdfPath) : { exists: false, mtimeMs: 0, size: 0 };
   const synctexExists = pdfStat.exists && Boolean(resolveSynctexPath(pdfPath));
-  const { bibKeys, labels } = exists ? collectProjectSymbols(dir, files) : { bibKeys: [], labels: [] };
+  const { bibKeys, labels, macros } = exists
+    ? collectProjectSymbols(dir, files)
+    : { bibKeys: [], labels: [], macros: {} };
 
   return {
     paperDir: dir,
@@ -950,6 +682,9 @@ async function buildState(paperDirInput, activeFile) {
     outline: chosen.endsWith(".tex") ? extractOutline(content) : [],
     bibKeys,
     labels,
+    macros,
+    recentDirs: persisted.recentDirs,
+    prefs: persisted.prefs,
     fileMtimeMs,
     pdfExists: pdfStat.exists,
     pdfMtimeMs: pdfStat.mtimeMs,
@@ -959,7 +694,7 @@ async function buildState(paperDirInput, activeFile) {
 }
 
 const server = new Server(
-  { name: "latex-studio", version: "3.3.0" },
+  { name: "latex-studio", version: SERVER_VERSION },
   { capabilities: { tools: {}, resources: {} } }
 );
 
@@ -1006,7 +741,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           paperDir: {
             type: "string",
-            description: "Optional path to the LaTeX paper directory.",
+            description: "Optional path to the LaTeX paper directory or a .tex file inside it.",
           },
           activeFile: {
             type: "string",
@@ -1033,11 +768,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           paperDir: {
             type: "string",
-            description: "Path to the LaTeX paper directory (defaults to last opened directory).",
+            description: "Path to the LaTeX paper directory or main .tex file (defaults to last opened directory).",
           },
           mainFile: {
             type: "string",
             description: "Optional main .tex file relative to paperDir.",
+          },
+          engine: {
+            type: "string",
+            enum: ["auto", "pdflatex", "xelatex", "lualatex"],
+            description: "Optional TeX engine override (defaults to auto-detection).",
           },
           runChktex: {
             type: "boolean",
@@ -1057,7 +797,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "ls_get_state",
-      description: "Read project files list, active file content, outline, and PDF metadata.",
+      description: "Read project files list, active file content, outline, symbols, recent folders, prefs, and PDF metadata.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1069,7 +809,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "ls_save_file",
-      description: "Save edited LaTeX or BibTeX source file to disk.",
+      description: "Save edited LaTeX or BibTeX source file to disk and refresh project symbols.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1083,7 +823,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "ls_create_file",
-      description: "Create a new .tex or .bib file inside the paper directory.",
+      description: "Create a new .tex, .bib, .sty, or .cls file inside the paper directory.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1103,6 +843,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           paperDir: { type: "string" },
           mainFile: { type: "string" },
+          engine: { type: "string", enum: ["auto", "pdflatex", "xelatex", "lualatex"] },
           runChktex: { type: "boolean" },
         },
       },
@@ -1168,11 +909,40 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "ls_pick_folder",
-      description: "Open a native OS folder selection dialog (Windows Explorer, macOS Finder, or Linux zenity/kdialog) and return the chosen folder path.",
+      description:
+        "Open a native OS folder selection dialog (Windows Explorer, macOS Finder, or Linux zenity/kdialog) and return the chosen folder path.",
       inputSchema: {
         type: "object",
         properties: {
           initialDir: { type: "string" },
+        },
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    {
+      name: "ls_save_prefs",
+      description: "Persist LaTeX Studio UI preferences in the plugin data directory.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          wordWrap: { type: "boolean" },
+          mathPreviewEnabled: { type: "boolean" },
+          paperDim: { type: "boolean" },
+          splitRatio: { type: "number" },
+          enginePref: { type: "string", enum: ["auto", "pdflatex", "xelatex", "lualatex"] },
+          autoCompileOnSave: { type: "boolean" },
+        },
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    {
+      name: "ls_clean_aux",
+      description: "Safely remove LaTeX auxiliary build artifacts while preserving sources, PDF, and SyncTeX.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          paperDir: { type: "string" },
+          mainFile: { type: "string" },
         },
       },
       _meta: { ui: { visibility: ["app"] } },
@@ -1204,16 +974,18 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const saved = loadPersistedState();
       const report = {
         ok: Boolean(tools.pdflatex.available || tools.xelatex.available),
+        version: SERVER_VERSION,
         nodeVersion: process.version,
         platform: process.platform,
         texDirsFound: getTexSearchDirs().length,
         dataDir: DATA_DIR,
         lastPaperDir: saved.lastPaperDir || "",
+        recentDirsCount: saved.recentDirs.length,
         tools,
       };
       const lines = toolNames.map((t) => `${tools[t].available ? "OK" : "MISSING"} ${t}: ${tools[t].path || "-"}`);
       return {
-        content: [{ type: "text", text: `LaTeX Doctor:\n${lines.join("\n")}` }],
+        content: [{ type: "text", text: `LaTeX Doctor (v${SERVER_VERSION}):\n${lines.join("\n")}` }],
         structuredContent: report,
       };
     }
@@ -1225,13 +997,17 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const text = String(args.content ?? "");
       fs.writeFileSync(target, text, "utf-8");
       const st = getFileStat(target);
-      const outline = target.endsWith(".tex") ? extractOutline(text) : [];
+      const lower = String(args.filename).toLowerCase();
+      const outline = lower.endsWith(".tex") ? extractOutline(text) : [];
+      const shouldRefreshSymbols = lower.endsWith(".tex") || lower.endsWith(".bib") || lower.endsWith(".sty");
+      const symbols = shouldRefreshSymbols ? collectProjectSymbols(dir, listProjectFiles(dir)) : null;
       return {
         content: [{ type: "text", text: `Saved ${args.filename}` }],
         structuredContent: {
           ok: true,
           filename: args.filename,
           outline,
+          ...(symbols ? { bibKeys: symbols.bibKeys, labels: symbols.labels, macros: symbols.macros } : {}),
           fileMtimeMs: st.mtimeMs,
           savedAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
         },
@@ -1264,16 +1040,23 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
 
     if (name === "ls_compile" || name === "latex_compile") {
-      const dir = resolvePaperDir(args.paperDir);
+      const { paperDir: dir, activeFile: targetFile } = resolvePaperDirAndFile(args.paperDir, args.mainFile);
       if (!dir || !fs.existsSync(dir)) {
         throw new Error(`Paper directory not found: ${dir || "(none)"}`);
       }
       const files = listProjectFiles(dir);
-      const mainFile = args.mainFile || detectMainFile(dir, files);
-      const result = await runCompile(dir, mainFile, { runChktex: Boolean(args.runChktex) });
+      const mainFile = args.mainFile || detectMainFile(dir, files, targetFile);
+      const savedPrefs = loadPersistedState().prefs;
+      const engineOpt = args.engine || savedPrefs.enginePref || "auto";
+      const result = await runCompile(dir, mainFile, {
+        engine: engineOpt,
+        runChktex: Boolean(args.runChktex),
+      });
       const msg = result.success
         ? `Compiled ${result.mainFile} via ${result.engine} (${result.passes} pass${result.passes > 1 ? "es" : ""}${result.bibTool ? ` + ${result.bibTool}` : ""}) in ${(result.durationMs / 1000).toFixed(1)}s — ${result.warningCount} warning(s)`
-        : `Compile failed (${result.engine}, pass ${result.passes}): ${result.errorCount} error(s), ${result.warningCount} warning(s)`;
+        : result.busy
+          ? "Compile skipped: another build is already in progress."
+          : `Compile failed (${result.engine}, pass ${result.passes}): ${result.errorCount} error(s), ${result.warningCount} warning(s)`;
       return {
         content: [{ type: "text", text: msg }],
         structuredContent: result,
@@ -1322,7 +1105,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
     if (name === "ls_synctex_forward") {
       const dir = resolvePaperDir(args.paperDir);
-      if (!dir) return { content: [{ type: "text", text: "No paper directory open" }], structuredContent: { ok: false, error: "No paper directory open" } };
+      if (!dir) {
+        return {
+          content: [{ type: "text", text: "No paper directory open" }],
+          structuredContent: { ok: false, error: "No paper directory open" },
+        };
+      }
       const files = listProjectFiles(dir);
       const mainFile = args.mainFile || detectMainFile(dir, files, args.activeFile);
       const pdfPath = getPdfPathForMain(dir, mainFile);
@@ -1342,7 +1130,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
     if (name === "ls_synctex_reverse") {
       const dir = resolvePaperDir(args.paperDir);
-      if (!dir) return { content: [{ type: "text", text: "No paper directory open" }], structuredContent: { ok: false, error: "No paper directory open" } };
+      if (!dir) {
+        return {
+          content: [{ type: "text", text: "No paper directory open" }],
+          structuredContent: { ok: false, error: "No paper directory open" },
+        };
+      }
       const files = listProjectFiles(dir);
       const mainFile = args.mainFile || detectMainFile(dir, files);
       const pdfPath = getPdfPathForMain(dir, mainFile);
@@ -1379,6 +1172,31 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
           folder: picked.folder,
           file: picked.file,
         },
+      };
+    }
+
+    if (name === "ls_save_prefs") {
+      const updated = savePersistedState({ prefs: args });
+      return {
+        content: [{ type: "text", text: "Preferences saved" }],
+        structuredContent: { ok: true, prefs: updated.prefs },
+      };
+    }
+
+    if (name === "ls_clean_aux") {
+      const dir = resolvePaperDir(args.paperDir);
+      if (!dir || !fs.existsSync(dir)) {
+        return {
+          content: [{ type: "text", text: "No paper directory open" }],
+          structuredContent: { ok: false, removedCount: 0, removedFiles: [], error: "No paper directory open" },
+        };
+      }
+      const files = listProjectFiles(dir);
+      const mainFile = args.mainFile || detectMainFile(dir, files);
+      const res = cleanAuxFiles(dir, mainFile);
+      return {
+        content: [{ type: "text", text: `Cleaned ${res.removedCount} auxiliary file(s).` }],
+        structuredContent: res,
       };
     }
 
