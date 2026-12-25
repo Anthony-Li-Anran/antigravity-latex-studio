@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"
+    viewBox="0 0 960 960" role="img" data-plugin="latex-studio"
+    data-symbol="Lx">
+  <title>LaTeX Studio (Lx)</title>
+  <desc>Antigravity badge for LaTeX Studio (Lx) in official cobalt blue.</desc>
+  <style>
+    .frame { fill: #E8F0FE; stroke: #1967D2; stroke-width: 28; }
+    .hero { fill: #1f1f1f; }
+    .badge-aura { fill: #ffffff; fill-opacity: 0.78; }
+    .badge-stroke { fill: none; stroke: #1967D2; stroke-width: 14;
+      stroke-linecap: round; stroke-linejoin: round; }
+    .badge-fill { fill: #1967D2; }
+    .series-bar { fill: #1967D2; }
+    .shell-on { fill: #1967D2; }
+    .shell-off { fill: #1f1f1f; fill-opacity: 0.16; }
+    @media (prefers-color-scheme: dark) {
+      .frame { fill: #172B4D; stroke: #8AB4F8; }
+      .hero { fill: #e3e3e3; }
+      .badge-aura { fill: #1f1f1f; fill-opacity: 0.72; }
+      .badge-stroke { stroke: #8AB4F8; }
+      .badge-fill { fill: #8AB4F8; }
+      .series-bar { fill: #8AB4F8; }
+      .shell-on { fill: #8AB4F8; }
+      .shell-off { fill: #e3e3e3; fill-opacity: 0.22; }
+    }
+    @media (max-width: 20.9px), (max-height: 20.9px) {
+      .frame { transform-box: view-box; transform-origin: 480px 480px;
+        transform: scale(1.09); stroke-width: 30.5; }
+      .hero { transform-box: view-box; transform-origin: 480px 474px;
+        transform: translate(0px, 4px) scale(1.18); }
+      .emblem { transform: translate(20px, -22px); }
+      .badge-stroke { stroke-width: 18; }
+      .series-bar { transform-box: view-box; transform-origin: 224px 736px;
+        transform: translate(-34px, 24px) scale(1.07, 1.22); }
+      .shell-on, .shell-off { transform-box: view-box; transform-origin: 736px 736px;
+        transform: translate(22px, 24px) scale(1.22); }
+    }
+    @media (max-width: 18.9px), (max-height: 18.9px) {
+      .frame { transform: scale(1.14); stroke-width: 31.9; }
+      .hero { transform: translate(0px, 7px) scale(1.32); }
+      .emblem { transform: translate(31px, -35px); }
+      .series-bar { transform: translate(-53px, 37px) scale(1.11, 1.34); }
+      .shell-on, .shell-off { transform: translate(40px, 37px) scale(1.34); }
+    }
+    @media (max-width: 16.9px), (max-height: 16.9px) {
+      .frame { transform: scale(1.2); stroke-width: 33.6; }
+      .hero { transform: translate(0px, 10px) scale(1.48); }
+      .emblem { transform: translate(44px, -50px); }
+      .series-bar { transform: translate(-76px, 53px) scale(1.16, 1.48); }
+      .shell-on, .shell-off { transform: translate(62px, 53px) scale(1.48); }
+    }
+    @media (max-width: 14.9px), (max-height: 14.9px) {
+      .frame { transform: scale(1.25); stroke-width: 35; }
+      .hero { transform: translate(0px, 12px) scale(1.68); }
+      .emblem { transform: translate(56px, -64px); }
+      .series-bar { transform: translate(-96px, 66px) scale(1.2, 1.6); }
+      .shell-on, .shell-off { transform: translate(80px, 66px) scale(1.6); }
+    }
+  </style>
+  <rect class="frame" x="134" y="134" width="692" height="692" rx="100"/>
+  <!-- Top-right corner emblem: minimalist split-pane document mark -->
+  <g class="emblem">
+    <g transform="translate(700, 268)">
+      <circle class="badge-aura" r="68"/>
+      <rect class="badge-stroke" x="-40" y="-32" width="80" height="64" rx="12"/>
+      <line class="badge-stroke" x1="0" y1="-32" x2="0" y2="32"/>
+      <line class="badge-stroke" x1="-22" y1="-10" x2="-12" y2="-10"/>
+      <line class="badge-stroke" x1="-22" y1="8" x2="-12" y2="8"/>
+      <circle class="badge-fill" cx="20" cy="0" r="8"/>
+    </g>
+  </g>
+  <!-- Hero monogram: Lx -->
+  <path class="hero" d="M322 358H368V546H468V590H322ZM492 418H540L565 470L590 418H638L589 502L642 590H592L565 536L538 590H488L541 502Z"/>
+  <rect class="series-bar" x="224" y="726" width="208" height="20" rx="10"/>
+  <circle class="shell-on" cx="616" cy="736" r="10"/>
+  <circle class="shell-on" cx="646" cy="736" r="10"/>
+  <circle class="shell-on" cx="676" cy="736" r="10"/>
+  <circle class="shell-on" cx="706" cy="736" r="10"/>
+  <circle class="shell-off" cx="736" cy="736" r="10"/>
+</svg>

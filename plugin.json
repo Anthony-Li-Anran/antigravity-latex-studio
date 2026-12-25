@@ -1,0 +1,18 @@
+{
+  "name": "latex-studio",
+  "displayName": "LaTeX Studio",
+  "version": "3.3.0",
+  "description": "LaTeX compilation and live preview studio for Antigravity.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Anthony-Li-Anran",
+    "url": "https://github.com/Anthony-Li-Anran"
+  },
+  "homepage": "https://github.com/Anthony-Li-Anran/antigravity-latex-studio",
+  "repository": "https://github.com/Anthony-Li-Anran/antigravity-latex-studio",
+  "suggestedPrompts": [
+    "Open LaTeX Studio for my current paper",
+    "Compile my LaTeX paper and fix any layout or syntax issues",
+    "Run latex_doctor to verify my local TeX, Biber, and SyncTeX setup"
+  ]
+}
