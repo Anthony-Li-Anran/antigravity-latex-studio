@@ -2,7 +2,7 @@
 
 LaTeX compilation and live preview studio for **Google Antigravity** (Windows, macOS, and Linux).
 
-`v3.4.0` · [MIT License](./LICENSE) · `Node.js >= 20` · `Zero-Dependency MCP App`
+`v3.4.0` · [MIT License](./LICENSE) · `Node.js >= 20` · `Zero-Dependency MCP App` · [Awesome Antigravity Plugins](https://github.com/biTQ-m/awesome-antigravity-plugins)
 
 ## Features
 
