@@ -157,7 +157,8 @@ ${cssCode}
           <button id="menuSync" class="menu-item" role="menuitem"><span>Sync to PDF</span><kbd>Ctrl+J</kbd></button>
           <div class="menu-sep"></div>
           <button id="menuEngine" class="menu-item" role="menuitem"><span>Engine</span><span id="menuEngineState" class="menu-state">Auto</span></button>
-          <button id="menuAutoCompile" class="menu-item" role="menuitem"><span>Auto-compile on save</span><span id="menuAutoCompileState" class="menu-state">Off</span></button>
+          <button id="menuLivePreview" class="menu-item" role="menuitem"><span>Live preview</span><span id="menuLivePreviewState" class="menu-state">On</span></button>
+          <button id="menuLiveDelay" class="menu-item" role="menuitem"><span>Live delay</span><span id="menuLiveDelayState" class="menu-state">1.2s</span></button>
           <button id="menuWrap" class="menu-item" role="menuitem"><span>Word wrap</span><span id="menuWrapState" class="menu-state">On</span></button>
           <button id="menuMathPreview" class="menu-item" role="menuitem"><span>Formula preview</span><span id="menuMathPreviewState" class="menu-state">On</span></button>
           <div class="menu-sep"></div>
@@ -165,8 +166,15 @@ ${cssCode}
           <button id="menuCleanAux" class="menu-item" role="menuitem"><span>Clean auxiliary files</span></button>
           <button id="menuRefresh" class="menu-item" role="menuitem"><span>Reload from disk</span></button>
           <button id="menuLogs" class="menu-item" role="menuitem"><span>Build diagnostics</span><kbd>Ctrl+Shift+J</kbd></button>
+          <div class="menu-sep"></div>
+          <button id="menuReleases" class="menu-item" role="menuitem"><span>Releases &amp; updates</span><span class="menu-state">v3.5.0</span></button>
         </div>
       </div>
+
+      <button id="btnLiveToggle" class="live-pill is-active" type="button" title="Toggle Live Preview (auto-compile after typing)" aria-pressed="true">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span class="live-label">Live</span>
+      </button>
 
       <button id="btnCompile" class="btn-primary" title="Save &amp; Compile PDF (Ctrl+Shift+S)">
         <span class="spinner" aria-hidden="true"></span>

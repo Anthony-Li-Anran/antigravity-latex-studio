@@ -21,10 +21,11 @@ import { createMathPreviewExtension, toggleMathPreviewEffect } from "./math_prev
 // Run pdf.js worker in-thread so it works cleanly under strict MCP App CSP
 globalThis.pdfjsWorker = pdfjsWorker;
 
-const app = new App({ name: "LaTeX Studio", version: "3.4.0" }, {});
+const app = new App({ name: "LaTeX Studio", version: "3.5.0" }, {});
 const IS_MAC = /Mac|iPod|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 const ENGINE_ORDER = ["auto", "pdflatex", "xelatex", "lualatex"];
 const ENGINE_LABELS = { auto: "Auto", pdflatex: "pdflatex", xelatex: "xelatex", lualatex: "lualatex" };
+const LIVE_DELAY_OPTIONS = [800, 1200, 2000];
 
 function joinDisplayPath(dir, rel) {
   if (!dir) return rel || "";
@@ -77,6 +78,12 @@ const state = {
   mathPreviewEnabled: true,
   enginePref: "auto",
   autoCompileOnSave: false,
+  livePreview: true,
+  liveDelayMs: 1200,
+  liveLintErrorCount: 0,
+  livePausedOnSyntax: false,
+  pendingLiveCompile: false,
+  pendingFullCompile: false,
   fileMtimeMs: 0,
   pdfExists: false,
   pdfMtimeMs: 0,
@@ -127,6 +134,7 @@ const state = {
   hostCaps: {
     message: false,
     updateModelContext: false,
+    openLinks: false,
   },
 };
 
@@ -273,11 +281,21 @@ const editorView = new EditorView({
         macros: state.macros,
         docText: state.content,
       })),
-      createLatexLinterExtension(() => ({
-        activeFile: state.activeFile,
-        bibKeys: state.bibKeys,
-        labels: state.labels,
-      })),
+      createLatexLinterExtension(
+        () => ({
+          activeFile: state.activeFile,
+          bibKeys: state.bibKeys,
+          labels: state.labels,
+        }),
+        (diags) => {
+          const prevErr = state.liveLintErrorCount;
+          state.liveLintErrorCount = (diags || []).filter((d) => d.severity === "error").length;
+          if (prevErr > 0 && state.liveLintErrorCount === 0 && state.livePausedOnSyntax && state.livePreview) {
+            state.livePausedOnSyntax = false;
+            scheduleLiveCompile(450);
+          }
+        }
+      ),
       createMathPreviewExtension(() => state.mathPreviewEnabled, () => state.macros),
       keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
       EditorView.domEventHandlers({
@@ -298,6 +316,9 @@ const editorView = new EditorView({
           state.content = update.state.doc.toString();
           renderFilesAndTabs();
           scheduleWordCount();
+          if (state.livePreview && state.paperDir && state.dirExists) {
+            scheduleLiveCompile();
+          }
           if (state.findOpen && state.findQuery && !state.findQuery.startsWith(":")) {
             updateFindStats();
           }
@@ -695,12 +716,18 @@ function scheduleSavePrefs() {
           splitRatio: state.splitRatio,
           enginePref: state.enginePref,
           autoCompileOnSave: state.autoCompileOnSave,
+          livePreview: state.livePreview,
+          liveDelayMs: state.liveDelayMs,
         },
       });
     } catch {
       // ignore silent pref save errors
     }
   }, 240);
+}
+
+function formatDelayLabel(ms) {
+  return `${(ms / 1000).toFixed(1)}s`;
 }
 
 function syncPrefsUI() {
@@ -710,8 +737,15 @@ function syncPrefsUI() {
   if (mathState) mathState.textContent = state.mathPreviewEnabled ? "On" : "Off";
   const engineState = $("menuEngineState");
   if (engineState) engineState.textContent = ENGINE_LABELS[state.enginePref] || "Auto";
-  const autoState = $("menuAutoCompileState");
-  if (autoState) autoState.textContent = state.autoCompileOnSave ? "On" : "Off";
+  const liveState = $("menuLivePreviewState");
+  if (liveState) liveState.textContent = state.livePreview ? "On" : "Off";
+  const delayState = $("menuLiveDelayState");
+  if (delayState) delayState.textContent = formatDelayLabel(state.liveDelayMs);
+  const liveBtn = $("btnLiveToggle");
+  if (liveBtn) {
+    liveBtn.classList.toggle("is-active", state.livePreview);
+    liveBtn.setAttribute("aria-pressed", String(state.livePreview));
+  }
   $("pdfPane").classList.toggle("paper-dim", state.paperDim);
   $("btnPaperDim").classList.toggle("is-active", state.paperDim);
 }
@@ -738,6 +772,12 @@ function applyPrefs(prefs) {
   }
   if (typeof prefs.autoCompileOnSave === "boolean") {
     state.autoCompileOnSave = prefs.autoCompileOnSave;
+  }
+  if (typeof prefs.livePreview === "boolean") {
+    state.livePreview = prefs.livePreview;
+  }
+  if (typeof prefs.liveDelayMs === "number" && Number.isFinite(prefs.liveDelayMs)) {
+    state.liveDelayMs = Math.max(500, Math.min(5000, Math.round(prefs.liveDelayMs)));
   }
   syncPrefsUI();
 }
@@ -929,41 +969,51 @@ async function renderPageSlot(slot, gen) {
     const viewport = pdfPage.getViewport({ scale: targetScale });
     const renderViewport = pdfPage.getViewport({ scale: targetScale * dpr });
 
+    const targetW = Math.max(1, Math.floor(renderViewport.width));
+    const targetH = Math.max(1, Math.floor(renderViewport.height));
+
+    // Double-buffer render offscreen to avoid any blank/white flash during live updates
+    const offscreen = document.createElement("canvas");
+    offscreen.width = targetW;
+    offscreen.height = targetH;
+    const offCtx = offscreen.getContext("2d");
+    await pdfPage.render({ canvasContext: offCtx, viewport: renderViewport }).promise;
+    if (gen !== state.pdfRenderGen) return;
+
+    // Atomic single-frame swap onto visible canvas
     slot.widthPx = Math.round(viewport.width);
     slot.heightPx = Math.round(viewport.height);
     slot.wrapper.style.width = `${slot.widthPx}px`;
     slot.wrapper.style.height = `${slot.heightPx}px`;
-
-    slot.canvas.width = Math.max(1, Math.floor(renderViewport.width));
-    slot.canvas.height = Math.max(1, Math.floor(renderViewport.height));
-
+    if (slot.canvas.width !== targetW || slot.canvas.height !== targetH) {
+      slot.canvas.width = targetW;
+      slot.canvas.height = targetH;
+    }
     const ctx = slot.canvas.getContext("2d");
-    await pdfPage.render({ canvasContext: ctx, viewport: renderViewport }).promise;
+    ctx.clearRect(0, 0, targetW, targetH);
+    ctx.drawImage(offscreen, 0, 0);
+
+    // Fetch & render selectable text layer cleanly, swapping only when ready
+    const textContent = await pdfPage.getTextContent();
     if (gen !== state.pdfRenderGen) return;
 
-    // Text layer for crisp vector selection & copying
+    const tmpLayer = document.createElement("div");
+    tmpLayer.style.setProperty("--scale-factor", String(targetScale));
+    const textLayer = new pdfjsLib.TextLayer({
+      textContentSource: textContent,
+      container: tmpLayer,
+      viewport,
+    });
+    await textLayer.render();
+    if (gen !== state.pdfRenderGen) return;
+
     if (slot.textLayer) {
       try {
         slot.textLayer.cancel();
       } catch {}
-      slot.textLayer = null;
     }
-    slot.textLayerDiv.replaceChildren();
     slot.textLayerDiv.style.setProperty("--scale-factor", String(targetScale));
-    const textContent = await pdfPage.getTextContent();
-    if (gen !== state.pdfRenderGen) return;
-
-    const textLayer = new pdfjsLib.TextLayer({
-      textContentSource: textContent,
-      container: slot.textLayerDiv,
-      viewport,
-    });
-    await textLayer.render();
-    if (gen !== state.pdfRenderGen) {
-      slot.textLayerDiv.replaceChildren();
-      return;
-    }
-
+    slot.textLayerDiv.replaceChildren(...tmpLayer.childNodes);
     slot.textLayer = textLayer;
     slot.renderedScale = targetScale;
 
@@ -1029,6 +1079,65 @@ function attachPageObserver(gen) {
   }
 }
 
+function createPageSlot(p, vp, totalPages) {
+  const wPx = Math.round(vp.width * state.currentScale);
+  const hPx = Math.round(vp.height * state.currentScale);
+
+  const wrapper = document.createElement("div");
+  wrapper.className = "pdf-page-card";
+  wrapper.id = `pdf-page-${p}`;
+  wrapper.dataset.page = String(p);
+  wrapper.style.width = `${wPx}px`;
+  wrapper.style.height = `${hPx}px`;
+
+  const canvas = document.createElement("canvas");
+  canvas.className = "pdf-page-canvas";
+  wrapper.appendChild(canvas);
+
+  const textLayerDiv = document.createElement("div");
+  textLayerDiv.className = "textLayer";
+  wrapper.appendChild(textLayerDiv);
+
+  const hlLayer = document.createElement("div");
+  hlLayer.className = "synctex-hl-layer";
+  wrapper.appendChild(hlLayer);
+
+  const badge = document.createElement("div");
+  badge.className = "pdf-page-badge";
+  badge.textContent = `${p} / ${totalPages}`;
+  wrapper.appendChild(badge);
+
+  const slot = {
+    pageNum: p,
+    wrapper,
+    canvas,
+    textLayerDiv,
+    hlLayer,
+    badge,
+    baseWidth: vp.width,
+    baseHeight: vp.height,
+    widthPx: wPx,
+    heightPx: hPx,
+    renderedScale: 0,
+    textLayer: null,
+  };
+
+  // Reverse SyncTeX on Ctrl/Cmd+Click or Double-Click
+  wrapper.addEventListener("click", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.button === 0) {
+      ev.preventDefault();
+      runReverseSyncFromEvent(slot, ev);
+    }
+  });
+  wrapper.addEventListener("dblclick", (ev) => {
+    const sel = window.getSelection();
+    if (sel && sel.toString().trim().length > 0) return;
+    runReverseSyncFromEvent(slot, ev);
+  });
+
+  return slot;
+}
+
 async function loadPdfDocument(preserveScroll = true) {
   if (!state.paperDir) {
     renderPdfEmpty(
@@ -1064,110 +1173,112 @@ async function loadPdfDocument(preserveScroll = true) {
   try {
     const { bytes, mtimeMs } = await fetchPdfBytesChunked();
     if (gen !== state.pdfRenderGen) return;
-    state.pdfMtimeMs = mtimeMs;
-    state.pdfSizeBytes = bytes.byteLength;
 
-    if (state.pdfDoc) {
-      try {
-        await state.pdfDoc.destroy();
-      } catch {}
-      state.pdfDoc = null;
-    }
-
+    // Parse new PDF completely BEFORE mutating DOM or destroying old document
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
-    const doc = await pdfjsLib.getDocument({ data: copy }).promise;
+    const newDoc = await pdfjsLib.getDocument({ data: copy }).promise;
     if (gen !== state.pdfRenderGen) {
-      doc.destroy().catch(() => {});
+      newDoc.destroy().catch(() => {});
       return;
     }
 
-    state.pdfDoc = doc;
-    state.pageCount = doc.numPages;
-    state.pageSlots = [];
-    state.renderedPagesOrder = [];
-    $("pageTotal").textContent = `/ ${doc.numPages}`;
-    $("pageJumpInput").value = String(Math.max(1, Math.min(state.currentPage, doc.numPages)));
-
-    const firstPage = await doc.getPage(1);
+    const firstPage = await newDoc.getPage(1);
     const firstVp = firstPage.getViewport({ scale: 1 });
-    state.currentScale = computeTargetScale(firstVp.width);
+    const nextScale = computeTargetScale(firstVp.width);
+    const canUpdateInPlace = preserveScroll && state.pageSlots.length > 0;
+
+    state.pdfMtimeMs = mtimeMs;
+    state.pdfSizeBytes = bytes.byteLength;
+    const oldDoc = state.pdfDoc;
+    state.pdfDoc = newDoc;
+    state.pageCount = newDoc.numPages;
+    state.currentScale = nextScale;
+    state.renderedPagesOrder = [];
     updateZoomLabel();
 
-    scroller.innerHTML = "";
-    for (let p = 1; p <= doc.numPages; p++) {
-      const vp = p === 1 ? firstVp : (await doc.getPage(p)).getViewport({ scale: 1 });
-      const wPx = Math.round(vp.width * state.currentScale);
-      const hPx = Math.round(vp.height * state.currentScale);
+    $("pageTotal").textContent = `/ ${newDoc.numPages}`;
+    state.currentPage = Math.max(1, Math.min(state.currentPage, newDoc.numPages));
+    $("pageJumpInput").value = String(state.currentPage);
 
-      const wrapper = document.createElement("div");
-      wrapper.className = "pdf-page-card";
-      wrapper.id = `pdf-page-${p}`;
-      wrapper.dataset.page = String(p);
-      wrapper.style.width = `${wPx}px`;
-      wrapper.style.height = `${hPx}px`;
+    if (canUpdateInPlace) {
+      const oldCount = state.pageSlots.length;
+      const keepCount = Math.min(oldCount, newDoc.numPages);
 
-      const canvas = document.createElement("canvas");
-      canvas.className = "pdf-page-canvas";
-      wrapper.appendChild(canvas);
+      // Reuse existing DOM cards & canvases intact (zero white flash!)
+      for (let p = 1; p <= keepCount; p++) {
+        const vp = p === 1 ? firstVp : (await newDoc.getPage(p)).getViewport({ scale: 1 });
+        if (gen !== state.pdfRenderGen) return;
+        const slot = state.pageSlots[p - 1];
+        slot.baseWidth = vp.width;
+        slot.baseHeight = vp.height;
+        slot.widthPx = Math.round(vp.width * nextScale);
+        slot.heightPx = Math.round(vp.height * nextScale);
+        slot.wrapper.style.width = `${slot.widthPx}px`;
+        slot.wrapper.style.height = `${slot.heightPx}px`;
+        if (slot.badge) slot.badge.textContent = `${p} / ${newDoc.numPages}`;
+        // Mark stale so pumpRenderQueue swaps in the freshly rendered offscreen canvas
+        slot.renderedScale = 0;
+      }
 
-      const textLayerDiv = document.createElement("div");
-      textLayerDiv.className = "textLayer";
-      wrapper.appendChild(textLayerDiv);
-
-      const hlLayer = document.createElement("div");
-      hlLayer.className = "synctex-hl-layer";
-      wrapper.appendChild(hlLayer);
-
-      const badge = document.createElement("div");
-      badge.className = "pdf-page-badge";
-      badge.textContent = `${p} / ${doc.numPages}`;
-      wrapper.appendChild(badge);
-
-      const slot = {
-        pageNum: p,
-        wrapper,
-        canvas,
-        textLayerDiv,
-        hlLayer,
-        baseWidth: vp.width,
-        baseHeight: vp.height,
-        widthPx: wPx,
-        heightPx: hPx,
-        renderedScale: 0,
-        textLayer: null,
-      };
-
-      // Reverse SyncTeX on Ctrl/Cmd+Click or Double-Click
-      wrapper.addEventListener("click", (ev) => {
-        if ((ev.ctrlKey || ev.metaKey) && ev.button === 0) {
-          ev.preventDefault();
-          runReverseSyncFromEvent(slot, ev);
+      if (newDoc.numPages > oldCount) {
+        for (let p = oldCount + 1; p <= newDoc.numPages; p++) {
+          const vp = p === 1 ? firstVp : (await newDoc.getPage(p)).getViewport({ scale: 1 });
+          if (gen !== state.pdfRenderGen) return;
+          const slot = createPageSlot(p, vp, newDoc.numPages);
+          scroller.appendChild(slot.wrapper);
+          state.pageSlots.push(slot);
+          if (state.pageObserver) state.pageObserver.observe(slot.wrapper);
         }
-      });
-      wrapper.addEventListener("dblclick", (ev) => {
-        const sel = window.getSelection();
-        if (sel && sel.toString().trim().length > 0) return;
-        runReverseSyncFromEvent(slot, ev);
-      });
+      } else if (newDoc.numPages < oldCount) {
+        const removed = state.pageSlots.splice(newDoc.numPages);
+        for (const slot of removed) {
+          if (state.pageObserver) state.pageObserver.unobserve(slot.wrapper);
+          state.visiblePages.delete(slot.pageNum);
+          if (slot.textLayer) {
+            try {
+              slot.textLayer.cancel();
+            } catch {}
+          }
+          slot.wrapper.remove();
+        }
+      }
 
-      scroller.appendChild(wrapper);
-      state.pageSlots.push(slot);
-    }
-
-    if (preserveScroll && prevScrollRatio > 0) {
-      scroller.scrollTop = Math.round(prevScrollRatio * scroller.scrollHeight);
-    }
-
-    attachPageObserver(gen);
-    // Proactively render page 1 (or current page) right away
-    const targetSlot = state.pageSlots[Math.min(state.currentPage, doc.numPages) - 1] || state.pageSlots[0];
-    if (targetSlot) {
-      state.visiblePages.add(targetSlot.pageNum);
+      // Ensure active observer uses latest generation token
+      attachPageObserver(gen);
+      const targetSlot = state.pageSlots[state.currentPage - 1] || state.pageSlots[0];
+      if (targetSlot) state.visiblePages.add(targetSlot.pageNum);
       pumpRenderQueue(gen);
+    } else {
+      state.pageSlots = [];
+      scroller.innerHTML = "";
+      for (let p = 1; p <= newDoc.numPages; p++) {
+        const vp = p === 1 ? firstVp : (await newDoc.getPage(p)).getViewport({ scale: 1 });
+        if (gen !== state.pdfRenderGen) return;
+        const slot = createPageSlot(p, vp, newDoc.numPages);
+        scroller.appendChild(slot.wrapper);
+        state.pageSlots.push(slot);
+      }
+
+      if (preserveScroll && prevScrollRatio > 0) {
+        scroller.scrollTop = Math.round(prevScrollRatio * scroller.scrollHeight);
+      }
+
+      attachPageObserver(gen);
+      const targetSlot = state.pageSlots[state.currentPage - 1] || state.pageSlots[0];
+      if (targetSlot) {
+        state.visiblePages.add(targetSlot.pageNum);
+        pumpRenderQueue(gen);
+      }
+    }
+
+    if (oldDoc && oldDoc !== newDoc) {
+      oldDoc.destroy().catch(() => {});
     }
   } catch (err) {
-    renderPdfEmpty("Failed to render PDF", escapeHtml(err.message || String(err)));
+    if (!preserveScroll || state.pageSlots.length === 0) {
+      renderPdfEmpty("Failed to render PDF", escapeHtml(err.message || String(err)));
+    }
   }
 }
 
@@ -1513,9 +1624,9 @@ async function switchFile(filename) {
   await loadState(state.paperDir, filename, false);
 }
 
-async function saveActiveFile() {
+async function saveActiveFile(opts = {}) {
   if (!state.paperDir || !state.activeFile) return false;
-  setStatus("Saving…", "busy");
+  if (!opts.silent) setStatus("Saving…", "busy");
   const res = await app.callServerTool({
     name: "ls_save_file",
     arguments: { paperDir: state.paperDir, filename: state.activeFile, content: state.content },
@@ -1530,10 +1641,10 @@ async function saveActiveFile() {
     if (sc.macros && typeof sc.macros === "object") state.macros = sc.macros;
     renderFilesAndTabs();
     renderOutline();
-    setStatus(`Saved ${sc.savedAt}`, "ok");
+    if (!opts.silent) setStatus(`Saved ${sc.savedAt}`, "ok");
     return true;
   }
-  setStatus(sc?.error || "Save failed", "err");
+  if (!opts.silent) setStatus(sc?.error || "Save failed", "err");
   return false;
 }
 
@@ -1557,21 +1668,73 @@ async function createNewFile(filename) {
   }
 }
 
-async function compileNow(opts = {}) {
-  if (state.compiling || !state.paperDir) {
-    if (!state.paperDir) showToast("Open a LaTeX folder first");
+let liveCompileTimer = null;
+function clearLiveCompileTimer() {
+  if (liveCompileTimer) {
+    clearTimeout(liveCompileTimer);
+    liveCompileTimer = null;
+  }
+}
+
+function scheduleLiveCompile(delayOverride) {
+  if (!state.livePreview || !state.paperDir || !state.dirExists) return;
+  clearLiveCompileTimer();
+  const delay = Number.isFinite(delayOverride) ? delayOverride : state.liveDelayMs || 1200;
+  liveCompileTimer = setTimeout(() => {
+    liveCompileTimer = null;
+    runLiveCompileIfReady();
+  }, delay);
+}
+
+function runLiveCompileIfReady() {
+  if (!state.livePreview || !state.paperDir || !state.dirExists) return;
+  if (state.compiling) {
+    state.pendingLiveCompile = true;
     return;
   }
+  // Skip live compile mid-typing when syntax has unclosed braces/math/environments
+  if (state.liveLintErrorCount > 0) {
+    state.livePausedOnSyntax = true;
+    setStatus("Waiting (syntax)", "idle");
+    return;
+  }
+  state.livePausedOnSyntax = false;
+  const isBib = state.activeFile && state.activeFile.toLowerCase().endsWith(".bib");
+  compileNow({ live: true, fast: !isBib });
+}
+
+async function compileNow(opts = {}) {
+  const isLive = Boolean(opts.live);
+  if (!state.paperDir) {
+    if (!isLive) showToast("Open a LaTeX folder first");
+    return;
+  }
+  if (state.compiling) {
+    if (!isLive) {
+      state.pendingFullCompile = true;
+      showToast("Full build queued…");
+    } else {
+      state.pendingLiveCompile = true;
+    }
+    return;
+  }
+
+  clearLiveCompileTimer();
   state.compiling = true;
   const btn = $("btnCompile");
-  btn.disabled = true;
-  btn.classList.add("is-loading");
-  $("compileLabel").textContent = "Compiling";
+  const liveBtn = $("btnLiveToggle");
+  if (isLive) {
+    if (liveBtn) liveBtn.classList.add("is-syncing");
+  } else {
+    btn.disabled = true;
+    btn.classList.add("is-loading");
+    $("compileLabel").textContent = "Compiling";
+  }
 
   if (isDirty()) {
-    await saveActiveFile();
+    await saveActiveFile({ silent: isLive });
   }
-  setStatus(opts.runChktex ? "Checking…" : "Compiling…", "busy");
+  setStatus(opts.runChktex ? "Checking…" : isLive ? "Live…" : "Compiling…", "busy");
 
   try {
     const res = await app.callServerTool({
@@ -1581,6 +1744,7 @@ async function compileNow(opts = {}) {
         mainFile: state.mainFile,
         engine: state.enginePref || "auto",
         runChktex: Boolean(opts.runChktex),
+        fast: Boolean(opts.fast),
       },
     });
     const sc = res?.structuredContent;
@@ -1594,10 +1758,17 @@ async function compileNow(opts = {}) {
     const secs = sc?.durationMs ? `${(sc.durationMs / 1000).toFixed(1)}s` : "";
     if (sc?.success) {
       state.pdfExists = true;
-      setStatus(
-        sc.warningCount > 0 ? `${sc.warningCount} warn` : `Built ${secs}`,
-        sc.warningCount > 0 ? "warn" : "ok"
-      );
+      if (isLive) {
+        setStatus(
+          sc.warningCount > 0 ? `${sc.warningCount} warn` : `Live · ${secs}`,
+          sc.warningCount > 0 ? "warn" : "ok"
+        );
+      } else {
+        setStatus(
+          sc.warningCount > 0 ? `${sc.warningCount} warn` : `Built ${secs}`,
+          sc.warningCount > 0 ? "warn" : "ok"
+        );
+      }
       if (opts.runChktex && sc.warningCount > 0) {
         state.showLogs = true;
         state.logTab = "problems";
@@ -1605,14 +1776,19 @@ async function compileNow(opts = {}) {
       }
       await loadPdfDocument(true);
     } else if (sc?.busy) {
-      setStatus("Build in progress…", "busy");
-      showToast("A compile is already running");
+      if (isLive) state.pendingLiveCompile = true;
+      else {
+        setStatus("Build in progress…", "busy");
+        showToast("A compile is already running");
+      }
     } else {
-      // Preserve previous valid PDF on compile failure!
+      // Preserve previous valid PDF on compile failure; never pop drawer during live typing
       setStatus(`${sc?.errorCount || 1} error${sc?.errorCount === 1 ? "" : "s"}`, "err");
-      state.showLogs = true;
-      state.logTab = "problems";
-      renderLogs();
+      if (!isLive) {
+        state.showLogs = true;
+        state.logTab = "problems";
+        renderLogs();
+      }
       if (sc?.pdfExists && sc.pdfMtimeMs !== state.pdfMtimeMs) {
         await loadPdfDocument(true);
       }
@@ -1621,9 +1797,19 @@ async function compileNow(opts = {}) {
     setStatus(`Error: ${e.message}`, "err");
   } finally {
     state.compiling = false;
+    if (liveBtn) liveBtn.classList.remove("is-syncing");
     btn.disabled = false;
     btn.classList.remove("is-loading");
     $("compileLabel").textContent = "Compile";
+
+    if (state.pendingFullCompile) {
+      state.pendingFullCompile = false;
+      state.pendingLiveCompile = false;
+      setTimeout(() => compileNow({ live: false, fast: false }), 50);
+    } else if (state.pendingLiveCompile && state.livePreview) {
+      state.pendingLiveCompile = false;
+      setTimeout(() => runLiveCompileIfReady(), 300);
+    }
   }
 }
 
@@ -1659,6 +1845,7 @@ setInterval(async () => {
   if (
     pollingBusy ||
     state.compiling ||
+    liveCompileTimer ||
     !state.paperDir ||
     !state.dirExists ||
     document.visibilityState !== "visible"
@@ -1791,10 +1978,15 @@ function wireEvents() {
     if (mod && key === "s") {
       e.preventDefault();
       if (e.shiftKey) {
-        compileNow();
+        compileNow({ live: false, fast: false });
       } else {
+        clearLiveCompileTimer();
         saveActiveFile().then((ok) => {
-          if (ok && state.autoCompileOnSave) compileNow();
+          if (ok && state.livePreview) {
+            runLiveCompileIfReady();
+          } else if (ok && state.autoCompileOnSave) {
+            compileNow({ live: false, fast: false });
+          }
         });
       }
     } else if (mod && key === "f") {
@@ -1897,8 +2089,10 @@ function wireEvents() {
 
   $("menuSave").onclick = () => {
     closeAllPopovers();
+    clearLiveCompileTimer();
     saveActiveFile().then((ok) => {
-      if (ok && state.autoCompileOnSave) compileNow();
+      if (ok && state.livePreview) runLiveCompileIfReady();
+      else if (ok && state.autoCompileOnSave) compileNow({ live: false, fast: false });
     });
   };
   $("menuFind").onclick = () => { closeAllPopovers(); ensureCodeVisible(); openFindBar(); };
@@ -1911,11 +2105,31 @@ function wireEvents() {
     scheduleSavePrefs();
     showToast(`Engine: ${ENGINE_LABELS[state.enginePref]}`);
   };
-  $("menuAutoCompile").onclick = () => {
-    state.autoCompileOnSave = !state.autoCompileOnSave;
+  const toggleLivePreview = () => {
+    state.livePreview = !state.livePreview;
+    if (!state.livePreview) {
+      clearLiveCompileTimer();
+      state.pendingLiveCompile = false;
+      state.livePausedOnSyntax = false;
+    }
     syncPrefsUI();
     scheduleSavePrefs();
-    showToast(state.autoCompileOnSave ? "Auto-compile on save enabled" : "Auto-compile on save disabled");
+    showToast(
+      state.livePreview ? `Live preview on (${formatDelayLabel(state.liveDelayMs)})` : "Live preview off"
+    );
+    if (state.livePreview && isDirty()) scheduleLiveCompile(400);
+  };
+  $("btnLiveToggle").onclick = toggleLivePreview;
+  $("menuLivePreview").onclick = () => {
+    closeAllPopovers();
+    toggleLivePreview();
+  };
+  $("menuLiveDelay").onclick = () => {
+    const idx = LIVE_DELAY_OPTIONS.indexOf(state.liveDelayMs);
+    state.liveDelayMs = LIVE_DELAY_OPTIONS[(idx + 1) % LIVE_DELAY_OPTIONS.length];
+    syncPrefsUI();
+    scheduleSavePrefs();
+    showToast(`Live delay: ${formatDelayLabel(state.liveDelayMs)}`);
   };
   $("menuWrap").onclick = () => {
     closeAllPopovers();
@@ -1958,6 +2172,24 @@ function wireEvents() {
     closeAllPopovers();
     state.showLogs = !state.showLogs;
     renderLogs();
+  };
+  $("menuReleases").onclick = async () => {
+    closeAllPopovers();
+    const url = "https://github.com/Anthony-Li-Anran/antigravity-latex-studio/releases";
+    if (state.hostCaps.openLinks) {
+      try {
+        await app.openLink({ url });
+        return;
+      } catch {
+        // fall back to clipboard
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast("Copied Releases URL");
+    } catch {
+      showToast(url);
+    }
   };
 
   window.addEventListener("click", closeAllPopovers);
@@ -2223,6 +2455,7 @@ applyHostContext(app.getHostContext());
 const caps = app.getHostCapabilities() || {};
 state.hostCaps.message = Boolean(caps.message);
 state.hostCaps.updateModelContext = Boolean(caps.updateModelContext);
+state.hostCaps.openLinks = Boolean(caps.openLinks);
 $("btnAttachCtx").classList.toggle("supported", state.hostCaps.updateModelContext);
 renderLogs();
 

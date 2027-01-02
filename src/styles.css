@@ -213,6 +213,7 @@ html, body {
 .dock-btn:focus-visible,
 .dock-zoom-btn:focus-visible,
 .status-pill:focus-visible,
+.live-pill:focus-visible,
 .sidebar-tab:focus-visible,
 .float-chip:focus-visible,
 .float-icon-btn:focus-visible,
@@ -541,6 +542,51 @@ html, body {
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
+}
+
+/* Quiet minimalist Live Preview toggle pill */
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.live-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.live-pill.is-active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+  flex-shrink: 0;
+  transition: background 0.16s ease;
+}
+.live-pill.is-active .live-dot {
+  background: var(--ok);
+}
+.live-pill.is-syncing .live-dot {
+  animation: pulse 1s ease-in-out infinite;
 }
 
 /* Primary Monochrome CTA */
@@ -1664,6 +1710,8 @@ html, body {
   .top-right { gap: 3px; }
   .pane-toggles { display: none; }
   .crumb-file { max-width: 112px; }
+  .live-label { display: none; }
+  .live-pill { padding: 0 7px; }
   .btn-primary { padding: 0 10px; }
 }
 

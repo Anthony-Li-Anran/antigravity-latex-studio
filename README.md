@@ -2,11 +2,12 @@
 
 LaTeX compilation and live preview studio for **Google Antigravity** (Windows, macOS, and Linux).
 
-`v3.4.0` · [MIT License](./LICENSE) · `Node.js >= 20` · `Zero-Dependency MCP App` · [Awesome Antigravity Plugins](https://github.com/biTQ-m/awesome-antigravity-plugins)
+`v3.5.0` · [MIT License](./LICENSE) · `Node.js >= 20` · `Zero-Dependency MCP App` · [Awesome Antigravity Plugins](https://github.com/biTQ-m/awesome-antigravity-plugins)
 
 ## Features
 
 - **Minimalist Split-Pane Workspace**: Single 44px breadcrumb header (`project / file`), collapsible tabbed `Files` / `Outline` drawer, full-bleed paper stage with a responsive floating capsule dock (page jump, zoom, Fit toggle, dark paper eye-care mode), keyboard-resizable split divider, and persisted UI preferences.
+- **Live Preview (Zero-Flicker Auto-Compile)**: Toggle `Live` right beside `Compile` for automatic single-pass TeX builds (`0.8s` / `1.2s` / `2.0s` delay in `···`), syntax-aware pause when braces/math/environments are still unclosed, coalesced trailing queue, silent failure handling (keeps previous valid PDF without popping logs), and double-buffered offscreen canvas + text-layer swaps with zero white flash and locked scroll position. Manual `Compile` (`Ctrl/Cmd+Shift+S`) or `.bib` edits always run a full multi-pass build with bibliography.
 - **CodeMirror 6 Editor**: Clean `.tex` / `.bib` syntax highlighting (including `$...$`, `$$...$$`, `\[...\]`, and `\(...\)`), bracket matching, search & `:line` jump, line commenting, word wrap toggle, and diagnostic line highlights.
 - **Inline Autocomplete**:
   - Type `\` for 120+ academic LaTeX commands plus your project's own custom macros (`\newcommand`, `\renewcommand`, `\DeclareMathOperator`).
@@ -63,9 +64,20 @@ git clone https://github.com/Anthony-Li-Anran/antigravity-latex-studio.git "$env
 
 ### Option 3: Release Source Archive
 
-Download the `v3.4.0` Source code `.zip` or `.tar.gz` from [GitHub Releases](https://github.com/Anthony-Li-Anran/antigravity-latex-studio/releases), extract it, and place the folder at `~/.gemini/config/plugins/latex-studio`.
+Download the `v3.5.0` Source code `.zip` or `.tar.gz` from [GitHub Releases](https://github.com/Anthony-Li-Anran/antigravity-latex-studio/releases), extract it, and place the folder at `~/.gemini/config/plugins/latex-studio`.
 
 Then restart/refresh Antigravity and open **LaTeX Studio** from the side pane **`+`** menu, or ask: *"Open LaTeX Studio for my current paper"*.
+
+## Updating
+
+Because LaTeX Studio makes **zero background network requests**, updates are always user-initiated (you can open the Releases page anytime from `···` → `Releases & updates`):
+
+- **Git clone (macOS / Linux):** `git -C ~/.gemini/config/plugins/latex-studio pull`
+- **Git clone (Windows PowerShell):** `git -C "$env:USERPROFILE\.gemini\config\plugins\latex-studio" pull`
+- **Antigravity CLI:** `agy plugin install https://github.com/Anthony-Li-Anran/antigravity-latex-studio`
+- **Community Marketplace:** Click **Update** in the sidebar.
+
+Then refresh/reopen the **LaTeX Studio** pane (or restart Antigravity) to load the latest bundle.
 
 ## Security & Privacy
 
@@ -118,4 +130,5 @@ MIT
 3. **一键安装**：
    - CLI：`agy plugin install https://github.com/Anthony-Li-Anran/antigravity-latex-studio`
    - 或直接克隆到 `~/.gemini/config/plugins/latex-studio`，重启/刷新 Antigravity 后在右侧 **`+`** 菜单打开 **`LaTeX Studio`**。
-4. **核心功能**：面向 Antigravity 的 LaTeX 编译预览平台——极简双栏界面、内置 Agent Skill、输入 `\` 智能补全（含项目自定义宏）、`\begin{` 环境自动闭合、`\cite{`/`\ref{`/`\input{` 联想真实文献、标签与文件、实时语法检查、离线 KaTeX 公式悬浮预览（支持跨文件宏）、矢量 PDF 预览与暗色护眼、双向 SyncTeX、PDF 划词 Quote/Comment 直发对话、最近文件夹、引擎切换、自动编译开关、安全清理辅助文件、Windows/macOS/Linux 原生文件夹选择弹窗。
+4. **核心功能**：面向 Antigravity 的 LaTeX 编译预览平台——极简双栏界面、**Live Preview 即时无闪烁预览**（快慢双轨编译、可调延迟、语法未闭合静默等待、双缓冲原地重绘）、内置 Agent Skill、输入 `\` 智能补全（含项目自定义宏）、`\begin{` 环境自动闭合、`\cite{`/`\ref{`/`\input{` 联想真实文献、标签与文件、实时语法检查、离线 KaTeX 公式悬浮预览（支持跨文件宏）、矢量 PDF 预览与暗色护眼、双向 SyncTeX、PDF 划词 Quote/Comment 直发对话、最近文件夹、引擎切换、安全清理辅助文件、Windows/macOS/Linux 原生文件夹选择弹窗。
+5. **一键更新**（零后台联网）：Git 安装执行 `git -C ~/.gemini/config/plugins/latex-studio pull`（Windows PowerShell：`git -C "$env:USERPROFILE\.gemini\config\plugins\latex-studio" pull`），或在 `···` → `Releases & updates` 查看新版本。

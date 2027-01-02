@@ -60,14 +60,14 @@ function listTrackedCandidateFiles(dir, prefix = "") {
 
 /* ==================== 1. PLUGIN & MARKETPLACE COMPLIANCE ==================== */
 
-test("plugin.json conforms to Antigravity schema and version 3.4.0", () => {
+test("plugin.json conforms to Antigravity schema and version 3.5.0", () => {
   const plugin = JSON.parse(fs.readFileSync(path.join(ROOT, "plugin.json"), "utf-8"));
   for (const key of Object.keys(plugin)) {
     assert.ok(ALLOWED_PLUGIN_FIELDS.has(key), `Unexpected top-level field in plugin.json: ${key}`);
   }
   assert.match(plugin.name, /^[a-z0-9-]+$/);
   assert.equal(plugin.displayName, "LaTeX Studio");
-  assert.equal(plugin.version, "3.4.0");
+  assert.equal(plugin.version, "3.5.0");
   assert.ok(plugin.description && plugin.description.length > 10);
   assert.ok(Array.isArray(plugin.suggestedPrompts) && plugin.suggestedPrompts.length === 3);
   assert.ok(fs.existsSync(path.join(ROOT, plugin.logo)), "Logo file missing");
@@ -438,7 +438,7 @@ test("isolated zero-node_modules MCP server full lifecycle + optional real pdfla
       capabilities: {},
       clientInfo: { name: "test-harness", version: "1.0.0" },
     });
-    assert.equal(init.serverInfo.version, "3.4.0");
+    assert.equal(init.serverInfo.version, "3.5.0");
     client.notify("notifications/initialized");
 
     const toolsRes = await client.request("tools/list");
@@ -453,7 +453,7 @@ test("isolated zero-node_modules MCP server full lifecycle + optional real pdfla
 
     const docRes = await client.request("tools/call", { name: "latex_doctor", arguments: {} });
     const hasPdflatex = Boolean(docRes.structuredContent.tools.pdflatex?.available);
-    assert.equal(docRes.structuredContent.version, "3.4.0");
+    assert.equal(docRes.structuredContent.version, "3.5.0");
 
     // Passing a .tex file path directly resolves parent folder + activeFile
     const openRes = await client.request("tools/call", {
@@ -480,10 +480,19 @@ test("isolated zero-node_modules MCP server full lifecycle + optional real pdfla
     // Save prefs & verify persistence on state reload
     const prefsRes = await client.request("tools/call", {
       name: "ls_save_prefs",
-      arguments: { enginePref: "xelatex", autoCompileOnSave: true, paperDim: true, splitRatio: 0.6 },
+      arguments: {
+        enginePref: "xelatex",
+        autoCompileOnSave: true,
+        paperDim: true,
+        splitRatio: 0.6,
+        livePreview: true,
+        liveDelayMs: 800,
+      },
     });
     assert.equal(prefsRes.structuredContent.prefs.enginePref, "xelatex");
     assert.equal(prefsRes.structuredContent.prefs.autoCompileOnSave, true);
+    assert.equal(prefsRes.structuredContent.prefs.livePreview, true);
+    assert.equal(prefsRes.structuredContent.prefs.liveDelayMs, 800);
     const pollRes = await client.request("tools/call", {
       name: "ls_poll_status",
       arguments: { paperDir, mainFile: "main.tex", activeFile: "main.tex" },
@@ -491,6 +500,14 @@ test("isolated zero-node_modules MCP server full lifecycle + optional real pdfla
     assert.equal(pollRes.structuredContent.ok, true);
 
     if (hasPdflatex) {
+      const fastRes = await client.request("tools/call", {
+        name: "ls_compile",
+        arguments: { paperDir, mainFile: "main.tex", engine: "pdflatex", fast: true },
+      });
+      assert.equal(fastRes.structuredContent.success, true, fastRes.structuredContent.logTail);
+      assert.equal(fastRes.structuredContent.fast, true);
+      assert.equal(fastRes.structuredContent.passes, 1);
+
       const compRes = await client.request("tools/call", {
         name: "latex_compile",
         arguments: { paperDir, mainFile: "main.tex", engine: "pdflatex" },

@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.5.0 (2027-01-02)
+
+### Added
+- **Live Preview (zero-flicker auto-compile)**: Minimalist `Live` toggle pill beside `Compile` with persisted `livePreview` (default on) and configurable `liveDelayMs` (`0.8s` / `1.2s` / `2.0s` in `···` menu).
+- **Fast single-pass live compile** (`fast: true` on `ls_compile` / `latex_compile`): Skips `bibtex`/`biber` and extra passes during live typing, while manual `Compile` (`Ctrl/Cmd+Shift+S`) and `.bib` edits always run a full multi-pass build.
+- **Zero-flicker double-buffered PDF updates**: Parses the new PDF before mutating DOM, reuses existing page cards, renders pages into offscreen canvases, swaps canvas frames atomically, and updates selectable text layers cleanly with pixel-stable scroll preservation.
+- **Syntax-aware pause & trailing coalescing**: Waits quietly when inline linter reports unclosed braces/math/environments (`Waiting (syntax)`), preserves the previous valid PDF without auto-opening Diagnostics during live builds, and queues edits or manual full builds seamlessly while compiling.
+- **`Releases & updates` menu item** in `···` opening the GitHub Releases page on user click via `app.openLink` (zero background network requests) plus Updating docs in `README.md`.
+
 ## 3.4.0 (2026-12-25)
 
 ### Added

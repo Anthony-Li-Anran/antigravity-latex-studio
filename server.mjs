@@ -31,7 +31,7 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = "ui://latex-studio/app.html";
 const CHUNK_BYTES = 384 * 1024;
-const SERVER_VERSION = "3.4.0";
+const SERVER_VERSION = "3.5.0";
 
 const RERUN_RE =
   /Rerun to get|Label\(s\) may have changed|Citation .* undefined|There were undefined references|Table widths have changed|Please \(re\)run/i;
@@ -43,6 +43,8 @@ const DEFAULT_PREFS = {
   splitRatio: 0.48,
   enginePref: "auto", // auto | pdflatex | xelatex | lualatex
   autoCompileOnSave: false,
+  livePreview: true,
+  liveDelayMs: 1200,
 };
 
 const VALID_ENGINES = new Set(["auto", "pdflatex", "xelatex", "lualatex"]);
@@ -132,6 +134,7 @@ const STATE_FILE = path.join(DATA_DIR, "state.json");
 function sanitizePrefs(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   const split = Number(src.splitRatio);
+  const liveDelay = Number(src.liveDelayMs);
   const enginePref = VALID_ENGINES.has(String(src.enginePref || "")) ? String(src.enginePref) : DEFAULT_PREFS.enginePref;
   return {
     wordWrap: typeof src.wordWrap === "boolean" ? src.wordWrap : DEFAULT_PREFS.wordWrap,
@@ -142,6 +145,10 @@ function sanitizePrefs(raw) {
     enginePref,
     autoCompileOnSave:
       typeof src.autoCompileOnSave === "boolean" ? src.autoCompileOnSave : DEFAULT_PREFS.autoCompileOnSave,
+    livePreview: typeof src.livePreview === "boolean" ? src.livePreview : DEFAULT_PREFS.livePreview,
+    liveDelayMs: Number.isFinite(liveDelay)
+      ? Math.max(500, Math.min(5000, Math.round(liveDelay)))
+      : DEFAULT_PREFS.liveDelayMs,
   };
 }
 
@@ -370,8 +377,10 @@ async function runCompile(paperDir, requestedMain = "main.tex", opts = {}) {
     const p1Errors = diagnostics.filter((d) => d.severity === "error").length;
     const p1Fatal = !s1.ok && (p1Errors > 0 || finalLog.split(/\r?\n/).some((l) => l.startsWith("! ")));
 
-    // Only run bibliography & extra passes when Pass 1 didn't hit a fatal error
-    if (!p1Fatal) {
+    const isFast = Boolean(opts.fast);
+
+    // Only run bibliography & extra passes when full build and Pass 1 didn't hit a fatal error
+    if (!isFast && !p1Fatal) {
       const bcfPath = path.join(buildDir, `${mainBase}.bcf`);
       const auxPath = path.join(buildDir, `${mainBase}.aux`);
       const hasBibFile = files.some((f) => f.endsWith(".bib"));
@@ -429,8 +438,9 @@ async function runCompile(paperDir, requestedMain = "main.tex", opts = {}) {
     const hasFatal = errorCount > 0 || finalLog.split(/\r?\n/).some((l) => l.startsWith("! "));
 
     const logLines = finalLog.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const passDesc = isFast ? "fast pass" : `${passes} pass${passes > 1 ? "es" : ""}${bibTool ? ` + ${bibTool}` : ""}`;
     const logTail = [
-      `--- ${engine} (${passes} pass${passes > 1 ? "es" : ""}${bibTool ? ` + ${bibTool}` : ""}) ---`,
+      `--- ${engine} (${passDesc}) ---`,
       bibOut ? `\n[${bibTool}]\n${bibOut.trim().split(/\r?\n/).slice(-14).join("\n")}\n` : "",
       logLines.slice(-75).join("\n"),
     ]
@@ -439,6 +449,7 @@ async function runCompile(paperDir, requestedMain = "main.tex", opts = {}) {
 
     return {
       success: pdfStat.exists && !hasFatal,
+      fast: isFast,
       pdfExists: pdfStat.exists,
       pdfMtimeMs: pdfStat.mtimeMs,
       pdfSizeBytes: pdfStat.size,
@@ -783,6 +794,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "boolean",
             description: "Optional: also run chktex static lint warnings.",
           },
+          fast: {
+            type: "boolean",
+            description: "Optional: run a single fast TeX pass for live preview (skips bibtex/biber and extra passes).",
+          },
         },
       },
     },
@@ -837,7 +852,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "ls_compile",
-      description: "Compile the main LaTeX document via smart multi-pass TeX with SyncTeX.",
+      description: "Compile the main LaTeX document via smart multi-pass TeX with SyncTeX (or single fast pass for live preview).",
       inputSchema: {
         type: "object",
         properties: {
@@ -845,6 +860,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           mainFile: { type: "string" },
           engine: { type: "string", enum: ["auto", "pdflatex", "xelatex", "lualatex"] },
           runChktex: { type: "boolean" },
+          fast: { type: "boolean" },
         },
       },
       _meta: { ui: { visibility: ["app"] } },
@@ -931,6 +947,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           splitRatio: { type: "number" },
           enginePref: { type: "string", enum: ["auto", "pdflatex", "xelatex", "lualatex"] },
           autoCompileOnSave: { type: "boolean" },
+          livePreview: { type: "boolean" },
+          liveDelayMs: { type: "number" },
         },
       },
       _meta: { ui: { visibility: ["app"] } },
@@ -1051,6 +1069,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const result = await runCompile(dir, mainFile, {
         engine: engineOpt,
         runChktex: Boolean(args.runChktex),
+        fast: Boolean(args.fast),
       });
       const msg = result.success
         ? `Compiled ${result.mainFile} via ${result.engine} (${result.passes} pass${result.passes > 1 ? "es" : ""}${result.bibTool ? ` + ${result.bibTool}` : ""}) in ${(result.durationMs / 1000).toFixed(1)}s — ${result.warningCount} warning(s)`
